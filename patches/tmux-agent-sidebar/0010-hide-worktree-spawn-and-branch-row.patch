@@ -1,0 +1,371 @@
+diff --git c/src/app/setup.rs i/src/app/setup.rs
+index 9a75e17..c4a8dbd 100644
+--- c/src/app/setup.rs
++++ i/src/app/setup.rs
+@@ -17,6 +17,8 @@ pub(super) fn init_state(tmux_pane: String) -> AppState {
+     state.bottom_panel_height = ui::bottom_panel_height_from_tmux();
+     state.pet_enabled = ui::pet_enabled_from_tmux();
+     state.header_enabled = ui::header_enabled_from_tmux();
++    state.worktree_spawn_enabled = ui::worktree_spawn_enabled_from_tmux();
++    state.branch_row_enabled = ui::branch_row_enabled_from_tmux();
+     state.global.load_from_tmux();
+     state.refresh();
+ 
+diff --git c/src/state.rs i/src/state.rs
+index 606efb0..7fac479 100644
+--- c/src/state.rs
++++ i/src/state.rs
+@@ -139,6 +139,16 @@ pub struct AppState {
+     /// `true`. When `false` the agent list starts at row 0, so mouse-click
+     /// routing must skip the header rows too (see `header_rows`).
+     pub header_enabled: bool,
++    /// Whether the repo header renders its right-aligned `+` worktree-spawn
++    /// button. Loaded once at startup from `@sidebar_worktree_spawn`. Defaults
++    /// to `true`. When `false` no spawn click target is registered either, so
++    /// the sidebar's worktree flow cannot be reached by mouse.
++    pub worktree_spawn_enabled: bool,
++    /// Whether each agent row renders its second line (branch label, dev-server
++    /// ports, and the sidebar-spawned worktree `×`). Loaded once at startup
++    /// from `@sidebar_branch_row`. Defaults to `true`. When `false` every pane
++    /// occupies a single line and no remove click target is registered.
++    pub branch_row_enabled: bool,
+ }
+ 
+ impl AppState {
+@@ -187,6 +197,8 @@ impl AppState {
+             sessions: SessionNamesState::new(),
+             pet_enabled: false,
+             header_enabled: true,
++            worktree_spawn_enabled: true,
++            branch_row_enabled: true,
+         };
+         crate::state::pet::reseed_pet_idle_motion(&mut state);
+         state
+diff --git c/src/tmux.rs i/src/tmux.rs
+index cc71730..11bb3d7 100644
+--- c/src/tmux.rs
++++ i/src/tmux.rs
+@@ -14,23 +14,23 @@ pub use options::{
+     PANE_OS_NOTIFY_TASK_FAILED, PANE_PENDING_SESSION_END, PANE_PENDING_WORKTREE_REMOVE,
+     PANE_PERMISSION_MODE, PANE_PROMPT, PANE_PROMPT_SOURCE, PANE_ROLE, PANE_SESSION_ID,
+     PANE_STARTED_AT, PANE_STATUS, PANE_SUBAGENTS, PANE_WAIT_REASON, PANE_WORKTREE_BRANCH,
+-    PANE_WORKTREE_NAME, SIDEBAR_AUTO_CREATE, SIDEBAR_BOTTOM_HEIGHT, SIDEBAR_COLOR_ACCENT,
+-    SIDEBAR_COLOR_ACTIVITY_TIMESTAMP, SIDEBAR_COLOR_AGENT_CLAUDE, SIDEBAR_COLOR_AGENT_CODEX,
+-    SIDEBAR_COLOR_AGENT_OPENCODE, SIDEBAR_COLOR_ALL, SIDEBAR_COLOR_BORDER, SIDEBAR_COLOR_BRANCH,
+-    SIDEBAR_COLOR_COMMIT_HASH, SIDEBAR_COLOR_DIFF_ADDED, SIDEBAR_COLOR_DIFF_DELETED,
+-    SIDEBAR_COLOR_ERROR, SIDEBAR_COLOR_FILE_CHANGE, SIDEBAR_COLOR_FILTER_INACTIVE,
+-    SIDEBAR_COLOR_IDLE, SIDEBAR_COLOR_PET_BODY, SIDEBAR_COLOR_PET_EYE, SIDEBAR_COLOR_PORT,
+-    SIDEBAR_COLOR_PR_LINK, SIDEBAR_COLOR_RESPONSE_ARROW, SIDEBAR_COLOR_RUNNING,
+-    SIDEBAR_COLOR_SECTION_TITLE, SIDEBAR_COLOR_SELECTION, SIDEBAR_COLOR_SESSION,
+-    SIDEBAR_COLOR_SUBAGENT, SIDEBAR_COLOR_TASK_PROGRESS, SIDEBAR_COLOR_TEXT_ACTIVE,
+-    SIDEBAR_COLOR_TEXT_INACTIVE, SIDEBAR_COLOR_TEXT_MUTED, SIDEBAR_COLOR_WAIT_REASON,
+-    SIDEBAR_COLOR_WAITING, SIDEBAR_CURSOR, SIDEBAR_ENABLED, SIDEBAR_FILTER, SIDEBAR_HEADER,
+-    SIDEBAR_ICON_ALL, SIDEBAR_ICON_BACKGROUND, SIDEBAR_ICON_ERROR, SIDEBAR_ICON_IDLE,
+-    SIDEBAR_ICON_RUNNING, SIDEBAR_ICON_UNKNOWN, SIDEBAR_ICON_WAITING,
+-    SIDEBAR_NOTIFICATION_ACTIVATE, SIDEBAR_NOTIFICATION_IGNORE_DND, SIDEBAR_NOTIFICATION_SOUND,
+-    SIDEBAR_NOTIFICATIONS, SIDEBAR_NOTIFICATIONS_EVENTS, SIDEBAR_PET, SIDEBAR_PID,
+-    SIDEBAR_POSITION, SIDEBAR_REPO_FILTER, SIDEBAR_WIDTH, get_all_global_options, get_option,
+-    get_pane_option_value, set_pane_option, unset_pane_option,
++    PANE_WORKTREE_NAME, SIDEBAR_AUTO_CREATE, SIDEBAR_BOTTOM_HEIGHT, SIDEBAR_BRANCH_ROW,
++    SIDEBAR_COLOR_ACCENT, SIDEBAR_COLOR_ACTIVITY_TIMESTAMP, SIDEBAR_COLOR_AGENT_CLAUDE,
++    SIDEBAR_COLOR_AGENT_CODEX, SIDEBAR_COLOR_AGENT_OPENCODE, SIDEBAR_COLOR_ALL,
++    SIDEBAR_COLOR_BORDER, SIDEBAR_COLOR_BRANCH, SIDEBAR_COLOR_COMMIT_HASH,
++    SIDEBAR_COLOR_DIFF_ADDED, SIDEBAR_COLOR_DIFF_DELETED, SIDEBAR_COLOR_ERROR,
++    SIDEBAR_COLOR_FILE_CHANGE, SIDEBAR_COLOR_FILTER_INACTIVE, SIDEBAR_COLOR_IDLE,
++    SIDEBAR_COLOR_PET_BODY, SIDEBAR_COLOR_PET_EYE, SIDEBAR_COLOR_PORT, SIDEBAR_COLOR_PR_LINK,
++    SIDEBAR_COLOR_RESPONSE_ARROW, SIDEBAR_COLOR_RUNNING, SIDEBAR_COLOR_SECTION_TITLE,
++    SIDEBAR_COLOR_SELECTION, SIDEBAR_COLOR_SESSION, SIDEBAR_COLOR_SUBAGENT,
++    SIDEBAR_COLOR_TASK_PROGRESS, SIDEBAR_COLOR_TEXT_ACTIVE, SIDEBAR_COLOR_TEXT_INACTIVE,
++    SIDEBAR_COLOR_TEXT_MUTED, SIDEBAR_COLOR_WAIT_REASON, SIDEBAR_COLOR_WAITING, SIDEBAR_CURSOR,
++    SIDEBAR_ENABLED, SIDEBAR_FILTER, SIDEBAR_HEADER, SIDEBAR_ICON_ALL, SIDEBAR_ICON_BACKGROUND,
++    SIDEBAR_ICON_ERROR, SIDEBAR_ICON_IDLE, SIDEBAR_ICON_RUNNING, SIDEBAR_ICON_UNKNOWN,
++    SIDEBAR_ICON_WAITING, SIDEBAR_NOTIFICATION_ACTIVATE, SIDEBAR_NOTIFICATION_IGNORE_DND,
++    SIDEBAR_NOTIFICATION_SOUND, SIDEBAR_NOTIFICATIONS, SIDEBAR_NOTIFICATIONS_EVENTS, SIDEBAR_PET,
++    SIDEBAR_PID, SIDEBAR_POSITION, SIDEBAR_REPO_FILTER, SIDEBAR_WIDTH, SIDEBAR_WORKTREE_SPAWN,
++    get_all_global_options, get_option, get_pane_option_value, set_pane_option, unset_pane_option,
+ };
+ pub use panes::{
+     find_active_pane, focused_pane_path, get_pane_path, get_sidebar_pane_info,
+diff --git c/src/tmux/options.rs i/src/tmux/options.rs
+index 1fb6eeb..74c5fb7 100644
+--- c/src/tmux/options.rs
++++ i/src/tmux/options.rs
+@@ -107,6 +107,8 @@ pub const SIDEBAR_NOTIFICATIONS: &str = "@sidebar_notifications";
+ pub const SIDEBAR_NOTIFICATION_SOUND: &str = "@sidebar_notification_sound";
+ pub const SIDEBAR_NOTIFICATION_ACTIVATE: &str = "@sidebar_notification_activate";
+ pub const SIDEBAR_NOTIFICATION_IGNORE_DND: &str = "@sidebar_notification_ignore_dnd";
++pub const SIDEBAR_WORKTREE_SPAWN: &str = "@sidebar_worktree_spawn";
++pub const SIDEBAR_BRANCH_ROW: &str = "@sidebar_branch_row";
+ pub const SIDEBAR_NOTIFICATIONS_EVENTS: &str = "@sidebar_notifications_events";
+ 
+ pub const SIDEBAR_COLOR_ACCENT: &str = "@sidebar_color_accent";
+diff --git c/src/ui/mod.rs i/src/ui/mod.rs
+index a67ed7b..09fbfcf 100644
+--- c/src/ui/mod.rs
++++ i/src/ui/mod.rs
+@@ -67,6 +67,44 @@ pub fn header_enabled_from_tmux() -> bool {
+     header_enabled_from_options(&opts)
+ }
+ 
++/// Read `@sidebar_worktree_spawn`, defaulting to `true` (on). When off, the
++/// right-aligned `+` button on each repo header is not rendered and no spawn
++/// click target is registered, so the sidebar's own worktree flow is
++/// unreachable. Projects that manage worktrees with their own tooling never
++/// want it, and an unused button one mis-click away from creating a worktree is
++/// worse than no button.
++pub fn worktree_spawn_enabled_from_options(opts: &HashMap<String, String>) -> bool {
++    read_flag(opts, tmux::SIDEBAR_WORKTREE_SPAWN)
++}
++
++pub fn worktree_spawn_enabled_from_tmux() -> bool {
++    let opts = crate::tmux::get_all_global_options();
++    worktree_spawn_enabled_from_options(&opts)
++}
++
++/// Read `@sidebar_branch_row`, defaulting to `true` (on). When off, the second
++/// line of every agent row is dropped entirely — that row carries the branch
++/// label, any detected dev-server ports, and the trailing `×` that removes a
++/// sidebar-spawned worktree, so all three go together. Named for the row rather
++/// than the branch because it governs the whole line.
++pub fn branch_row_enabled_from_options(opts: &HashMap<String, String>) -> bool {
++    read_flag(opts, tmux::SIDEBAR_BRANCH_ROW)
++}
++
++pub fn branch_row_enabled_from_tmux() -> bool {
++    let opts = crate::tmux::get_all_global_options();
++    branch_row_enabled_from_options(&opts)
++}
++
++/// Shared truthiness for the on/off display options: absent means on, and the
++/// same spellings `@sidebar_header` accepts are accepted here.
++fn read_flag(opts: &HashMap<String, String>, key: &str) -> bool {
++    opts.get(key)
++        .map(|s| s.trim().to_ascii_lowercase())
++        .map(|s| !matches!(s.as_str(), "off" | "false" | "0" | "no"))
++        .unwrap_or(true)
++}
++
+ // ── public entry point ──────────────────────────────────────────────
+ 
+ pub fn draw(frame: &mut Frame, state: &mut AppState) {
+@@ -177,4 +215,52 @@ mod tests {
+             );
+         }
+     }
++
++    #[test]
++    fn worktree_spawn_and_branch_row_default_on_when_unset() {
++        let opts = HashMap::new();
++        assert!(worktree_spawn_enabled_from_options(&opts));
++        assert!(branch_row_enabled_from_options(&opts));
++    }
++
++    #[test]
++    fn worktree_spawn_and_branch_row_accept_the_header_spellings() {
++        for value in ["off", "OFF", " off ", "false", "0", "no"] {
++            assert!(
++                !worktree_spawn_enabled_from_options(&opts_with(
++                    tmux::SIDEBAR_WORKTREE_SPAWN,
++                    value
++                )),
++                "expected {value:?} to disable the spawn button"
++            );
++            assert!(
++                !branch_row_enabled_from_options(&opts_with(tmux::SIDEBAR_BRANCH_ROW, value)),
++                "expected {value:?} to disable the branch row"
++            );
++        }
++        for value in ["on", "true", "1", "yes"] {
++            assert!(worktree_spawn_enabled_from_options(&opts_with(
++                tmux::SIDEBAR_WORKTREE_SPAWN,
++                value
++            )));
++            assert!(branch_row_enabled_from_options(&opts_with(
++                tmux::SIDEBAR_BRANCH_ROW,
++                value
++            )));
++        }
++    }
++
++    #[test]
++    fn worktree_spawn_and_branch_row_treat_empty_as_on_like_the_header() {
++        // Deliberately unlike `@sidebar_pet`, which reads empty as off. These
++        // two default to upstream behaviour, so only an explicit off disables.
++        assert!(worktree_spawn_enabled_from_options(&opts_with(
++            tmux::SIDEBAR_WORKTREE_SPAWN,
++            ""
++        )));
++        assert!(branch_row_enabled_from_options(&opts_with(
++            tmux::SIDEBAR_BRANCH_ROW,
++            ""
++        )));
++    }
+ }
+diff --git c/src/ui/panes/row_collector.rs i/src/ui/panes/row_collector.rs
+index dae29bb..03e366b 100644
+--- c/src/ui/panes/row_collector.rs
++++ i/src/ui/panes/row_collector.rs
+@@ -66,7 +66,9 @@ pub(super) fn collect(state: &AppState, width: u16) -> CollectedRows {
+             .panes
+             .iter()
+             .find_map(|(_, git)| git.repo_root.clone());
+-        let spans: Vec<Span<'static>> = if let Some(ref root) = repo_root {
++        let spans: Vec<Span<'static>> = if let Some(ref root) = repo_root
++            && state.worktree_spawn_enabled
++        {
+             let title_w = display_width(title);
+             let pad_width = width
+                 .saturating_sub(title_w)
+@@ -93,6 +95,7 @@ pub(super) fn collect(state: &AppState, width: u16) -> CollectedRows {
+         collected.lines.push(Line::from(spans));
+         collected.line_to_row.push(None);
+ 
++        let blank_git = crate::group::PaneGitInfo::default();
+         for (pane, git_info) in filtered_panes.iter() {
+             let is_selected = state.focus_state.sidebar_focused
+                 && state.focus_state.focus == Focus::Panes
+@@ -104,10 +107,22 @@ pub(super) fn collect(state: &AppState, width: u16) -> CollectedRows {
+             let ports = pane_state.map(|s| s.ports.as_slice());
+             let task_progress = pane_state.and_then(|s| s.task_progress.as_ref());
+             let status_line_idx = collected.lines.len();
++            // `@sidebar_branch_row off` drops the second line of every agent
++            // row. `git_info` and `ports` feed nothing in the row renderer
++            // except that one line, which emits only when it has a branch or a
++            // port to show — so handing it neither is exactly equivalent to
++            // suppressing the row, without threading a flag through an
++            // 11-argument signature and its two dozen call sites.
++            let (row_git, row_ports): (&crate::group::PaneGitInfo, Option<&[u16]>) =
++                if state.branch_row_enabled {
++                    (git_info, ports)
++                } else {
++                    (&blank_git, None)
++                };
+             let pane_lines = row::render_pane_lines_with_ports(
+                 pane,
+-                git_info,
+-                ports,
++                row_git,
++                row_ports,
+                 task_progress,
+                 is_selected,
+                 is_active,
+@@ -129,7 +144,8 @@ pub(super) fn collect(state: &AppState, width: u16) -> CollectedRows {
+             // trailing `×` from the row helper so the click target
+             // lines up with the rendered glyph even when the branch
+             // name truncates.
+-            if pane.sidebar_spawned
++            if state.branch_row_enabled
++                && pane.sidebar_spawned
+                 && git_info.is_worktree
+                 && pane_line_count >= 2
+                 && let Some(x) =
+diff --git c/tests/panes_tests.rs i/tests/panes_tests.rs
+index 9a31583..b6aefa5 100644
+--- c/tests/panes_tests.rs
++++ i/tests/panes_tests.rs
+@@ -415,3 +415,105 @@ fn repo_popup_highlights_selected_entry_with_background() {
+     ╰[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]╯[fg:240]
+     ");
+ }
++
++// ─── @sidebar_worktree_spawn / @sidebar_branch_row ──────────────────
++
++/// Repo group whose panes carry real git info, so the header renders its
++/// right-aligned `+` spawn button and each pane gets a branch row.
++fn group_with_git(
++    name: &str,
++    branch: &str,
++    panes: Vec<tmux_agent_sidebar::tmux::PaneInfo>,
++) -> tmux_agent_sidebar::group::RepoGroup {
++    tmux_agent_sidebar::group::RepoGroup {
++        name: name.into(),
++        has_focus: true,
++        panes: panes
++            .into_iter()
++            .map(|p| {
++                (
++                    p,
++                    tmux_agent_sidebar::group::PaneGitInfo {
++                        repo_root: Some("/repo".into()),
++                        branch: Some(branch.into()),
++                        is_worktree: false,
++                        worktree_name: None,
++                    },
++                )
++            })
++            .collect(),
++    }
++}
++
++fn git_state(branch: &str) -> tmux_agent_sidebar::state::AppState {
++    let mut pane = make_pane(AgentType::Claude, PaneStatus::Idle);
++    pane.pane_id = "%1".into();
++    pane.session_name = "frontend-ui".into();
++    let mut state = make_state(vec![]);
++    state.header_enabled = false;
++    state.bottom_panel_height = 0;
++    state.repo_groups = vec![group_with_git("frontend", branch, vec![pane])];
++    state.rebuild_row_targets();
++    state
++}
++
++#[test]
++fn spawn_button_and_branch_row_render_by_default() {
++    let mut state = git_state("feat/small-fixes");
++    let output = render_to_string(&mut state, 34, 4);
++    insta::assert_snapshot!(output, @"
++    frontend                         +
++    ┃ ○ frontend-ui
++    ┃   feat/small-fixes
++        Waiting for prompt…
++    ");
++    assert_eq!(
++        state.layout.repo_spawn_targets.len(),
++        1,
++        "the `+` must be clickable by default"
++    );
++}
++
++#[test]
++fn spawn_button_off_removes_the_button_and_its_click_target() {
++    let mut state = git_state("feat/small-fixes");
++    state.worktree_spawn_enabled = false;
++    let output = render_to_string(&mut state, 34, 4);
++    insta::assert_snapshot!(output, @"
++    frontend
++    ┃ ○ frontend-ui
++    ┃   feat/small-fixes
++        Waiting for prompt…
++    ");
++    assert!(
++        state.layout.repo_spawn_targets.is_empty(),
++        "no `+` rendered means no spawn click target"
++    );
++}
++
++#[test]
++fn branch_row_off_collapses_each_pane_to_a_single_line() {
++    let mut state = git_state("feat/small-fixes");
++    state.branch_row_enabled = false;
++    let output = render_to_string(&mut state, 34, 4);
++    insta::assert_snapshot!(output, @"
++    frontend                         +
++    ┃ ○ frontend-ui
++        Waiting for prompt…
++    ");
++}
++
++#[test]
++fn both_off_leaves_a_bare_repo_header_and_one_line_per_pane() {
++    let mut state = git_state("feat/small-fixes");
++    state.worktree_spawn_enabled = false;
++    state.branch_row_enabled = false;
++    let output = render_to_string(&mut state, 34, 4);
++    insta::assert_snapshot!(output, @"
++    frontend
++    ┃ ○ frontend-ui
++        Waiting for prompt…
++    ");
++    assert!(state.layout.repo_spawn_targets.is_empty());
++    assert!(state.layout.spawn_remove_targets.is_empty());
++}

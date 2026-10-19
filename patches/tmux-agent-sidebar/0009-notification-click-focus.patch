@@ -1,144 +1,159 @@
-diff --git a/src/cli/hook/handlers/attention.rs b/src/cli/hook/handlers/attention.rs
-index 7fe65b5..8154ead 100644
---- a/src/cli/hook/handlers/attention.rs
-+++ b/src/cli/hook/handlers/attention.rs
-@@ -131,6 +131,7 @@ mod tests {
+diff --git c/src/cli/hook/handlers/attention.rs i/src/cli/hook/handlers/attention.rs
+index 7fe65b5..514fd4a 100644
+--- c/src/cli/hook/handlers/attention.rs
++++ i/src/cli/hook/handlers/attention.rs
+@@ -131,6 +131,8 @@ mod tests {
              enabled: false,
              events: Default::default(),
              sound: None,
 +            activate: None,
++            ignore_dnd: false,
          };
          on_notification(
              pane,
-@@ -165,6 +166,7 @@ mod tests {
+@@ -165,6 +167,8 @@ mod tests {
              enabled: false,
              events: Default::default(),
              sound: None,
 +            activate: None,
++            ignore_dnd: false,
          };
          on_notification(
              pane,
-@@ -203,6 +205,7 @@ mod tests {
+@@ -203,6 +207,8 @@ mod tests {
              enabled: false,
              events: Default::default(),
              sound: None,
 +            activate: None,
++            ignore_dnd: false,
          };
          on_notification(
              pane,
-@@ -233,6 +236,7 @@ mod tests {
+@@ -233,6 +239,8 @@ mod tests {
              enabled: false,
              events: Default::default(),
              sound: None,
 +            activate: None,
++            ignore_dnd: false,
          };
          on_notification(
              pane,
-@@ -266,6 +270,7 @@ mod tests {
+@@ -266,6 +274,8 @@ mod tests {
              enabled: false,
              events: Default::default(),
              sound: None,
 +            activate: None,
++            ignore_dnd: false,
          };
          on_notification(
              pane,
-@@ -295,6 +300,7 @@ mod tests {
+@@ -295,6 +305,8 @@ mod tests {
              enabled: false,
              events: Default::default(),
              sound: None,
 +            activate: None,
++            ignore_dnd: false,
          };
          on_notification(
              pane,
-@@ -331,6 +337,7 @@ mod tests {
+@@ -331,6 +343,8 @@ mod tests {
              enabled: false,
              events: Default::default(),
              sound: None,
 +            activate: None,
++            ignore_dnd: false,
          };
          on_notification(pane, &ctx, "", /* meta_only */ false, &notifications);
  
-@@ -355,6 +362,7 @@ mod tests {
+@@ -355,6 +369,8 @@ mod tests {
              enabled: false,
              events: Default::default(),
              sound: None,
 +            activate: None,
++            ignore_dnd: false,
          };
          on_permission_denied(pane, &ctx, &notifications);
          assert_eq!(
-diff --git a/src/cli/hook/handlers/run.rs b/src/cli/hook/handlers/run.rs
-index 75d36b4..f29c882 100644
---- a/src/cli/hook/handlers/run.rs
-+++ b/src/cli/hook/handlers/run.rs
-@@ -246,6 +246,7 @@ mod tests {
+diff --git c/src/cli/hook/handlers/run.rs i/src/cli/hook/handlers/run.rs
+index 75d36b4..a6db09f 100644
+--- c/src/cli/hook/handlers/run.rs
++++ i/src/cli/hook/handlers/run.rs
+@@ -246,6 +246,8 @@ mod tests {
                  enabled: false,
                  events: Default::default(),
                  sound: None,
 +                activate: None,
++                ignore_dnd: false,
              },
          );
  
-@@ -282,6 +283,7 @@ mod tests {
+@@ -282,6 +284,8 @@ mod tests {
                  enabled: false,
                  events: Default::default(),
                  sound: None,
 +                activate: None,
++                ignore_dnd: false,
              },
          );
  
-@@ -318,6 +320,7 @@ mod tests {
+@@ -318,6 +322,8 @@ mod tests {
                  enabled: false,
                  events: Default::default(),
                  sound: None,
 +                activate: None,
++                ignore_dnd: false,
              },
          );
  
-@@ -350,6 +353,7 @@ mod tests {
+@@ -350,6 +356,8 @@ mod tests {
                  enabled: false,
                  events: Default::default(),
                  sound: None,
 +                activate: None,
++                ignore_dnd: false,
              },
          );
          assert_eq!(exit, 0);
-diff --git a/src/cli/hook/handlers/session.rs b/src/cli/hook/handlers/session.rs
-index fd48a21..08198cc 100644
---- a/src/cli/hook/handlers/session.rs
-+++ b/src/cli/hook/handlers/session.rs
-@@ -105,6 +105,7 @@ mod tests {
+diff --git c/src/cli/hook/handlers/session.rs i/src/cli/hook/handlers/session.rs
+index fd48a21..1833880 100644
+--- c/src/cli/hook/handlers/session.rs
++++ i/src/cli/hook/handlers/session.rs
+@@ -105,6 +105,8 @@ mod tests {
              enabled: false,
              events: Default::default(),
              sound: None,
 +            activate: None,
++            ignore_dnd: false,
          }
      }
  
-@@ -295,6 +296,7 @@ mod tests {
+@@ -295,6 +297,8 @@ mod tests {
                  .into_iter()
                  .collect(),
              sound: None,
 +            activate: None,
++            ignore_dnd: false,
          }
      }
  
-diff --git a/src/cli/hook/handlers/subagent.rs b/src/cli/hook/handlers/subagent.rs
-index e134fd8..eb66db4 100644
---- a/src/cli/hook/handlers/subagent.rs
-+++ b/src/cli/hook/handlers/subagent.rs
-@@ -57,6 +57,7 @@ mod tests {
+diff --git c/src/cli/hook/handlers/subagent.rs i/src/cli/hook/handlers/subagent.rs
+index e134fd8..aa3e24c 100644
+--- c/src/cli/hook/handlers/subagent.rs
++++ i/src/cli/hook/handlers/subagent.rs
+@@ -57,6 +57,8 @@ mod tests {
              enabled: false,
              events: Default::default(),
              sound: None,
 +            activate: None,
++            ignore_dnd: false,
          }
      }
  
-diff --git a/src/desktop_notification.rs b/src/desktop_notification.rs
-index 879ce2d..c5cfafa 100644
---- a/src/desktop_notification.rs
-+++ b/src/desktop_notification.rs
-@@ -73,6 +73,11 @@ pub struct DesktopNotificationSettings {
+diff --git c/src/desktop_notification.rs i/src/desktop_notification.rs
+index 879ce2d..1a4a8d0 100644
+--- c/src/desktop_notification.rs
++++ i/src/desktop_notification.rs
+@@ -73,6 +73,18 @@ pub struct DesktopNotificationSettings {
      /// macOS: a name from `/System/Library/Sounds`. Linux: a freedesktop sound
      /// name passed to `notify-send` as a hint.
      pub sound: Option<String>,
@@ -147,18 +162,26 @@ index 879ce2d..c5cfafa 100644
 +    /// to `$__CFBundleIdentifier`, which macOS sets on every process an app
 +    /// launches — so for an agent started in a terminal this is that terminal.
 +    pub activate: Option<String>,
++    /// macOS only: deliver even while a Focus (Do Not Disturb, Sleep, …) is
++    /// active. Focus does not block *delivery*, only *presentation* — suppressed
++    /// notifications are stored unpresented and land on screen in a batch when
++    /// it lifts, hours after the agent actually wanted you. Off by default:
++    /// turning it on means agents can interrupt you at night, which is a choice
++    /// only the person being woken should make.
++    pub ignore_dnd: bool,
  }
  
  impl Default for DesktopNotificationSettings {
-@@ -81,6 +86,7 @@ impl Default for DesktopNotificationSettings {
+@@ -81,6 +93,8 @@ impl Default for DesktopNotificationSettings {
              enabled: true,
              events: DesktopNotificationEvent::DEFAULT.iter().copied().collect(),
              sound: None,
 +            activate: None,
++            ignore_dnd: false,
          }
      }
  }
-@@ -104,10 +110,17 @@ impl DesktopNotificationSettings {
+@@ -104,10 +118,20 @@ impl DesktopNotificationSettings {
                  .map(String::as_str),
          );
  
@@ -168,15 +191,18 @@ index 879ce2d..c5cfafa 100644
 +            std::env::var("__CFBundleIdentifier").ok().as_deref(),
 +        );
 +
++        let ignore_dnd = read_bool(opts, tmux::SIDEBAR_NOTIFICATION_IGNORE_DND).unwrap_or(false);
++
          Self {
              enabled,
              events,
              sound,
 +            activate,
++            ignore_dnd,
          }
      }
  
-@@ -131,6 +144,86 @@ fn parse_sound(raw: Option<&str>) -> Option<String> {
+@@ -131,6 +155,86 @@ fn parse_sound(raw: Option<&str>) -> Option<String> {
      Some(value.to_string())
  }
  
@@ -263,7 +289,7 @@ index 879ce2d..c5cfafa 100644
  fn parse_events(raw: &str) -> HashSet<DesktopNotificationEvent> {
      let trimmed = raw.trim();
      if trimmed.is_empty() {
-@@ -206,7 +299,13 @@ pub fn notify_if_allowed(
+@@ -206,7 +310,14 @@ pub fn notify_if_allowed(
          return false;
      }
  
@@ -274,21 +300,94 @@ index 879ce2d..c5cfafa 100644
 +        settings.sound.as_deref(),
 +        pane_id,
 +        settings.activate.as_deref(),
++        settings.ignore_dnd,
 +    ) {
          Ok(()) => {
              tmux::set_pane_option(pane_id, key, &encode_stamp(now, &normalized_fingerprint));
              true
-@@ -256,9 +355,39 @@ fn normalize_fingerprint(value: &str) -> String {
+@@ -256,9 +367,111 @@ fn normalize_fingerprint(value: &str) -> String {
      value.replace(['|', '\n', '\r'], " ")
  }
  
 -fn send_desktop_notification(title: &str, body: &str, sound: Option<&str>) -> Result<(), String> {
++/// Build the `terminal-notifier` invocation.
++///
++/// `-group` is what keeps the backlog bounded. macOS holds a delivered
++/// notification until it is dismissed by hand, so without a group every turn
++/// leaves another banner behind and the whole undismissed pile is re-presented
++/// each time a fresh one lands on top — which reads as the same notifications
++/// arriving over and over. terminal-notifier removes an older notification
++/// sharing the group, so keying on the pane leaves each agent represented by
++/// exactly one banner: its most recent state, and the one whose `-execute`
++/// jumps somewhere still worth going.
++///
++/// The caller must only reach here with a `pane_id` that `focus_command`
++/// accepted, which is what keeps the group id free of shell metacharacters.
++///
++/// Group id for a pane's notifications: a slug of the title, which is
++/// `repo (branch) / agent`.
++///
++/// Deliberately *not* the pane id. All of an agent's other identity — the
++/// dedupe stamp, the notification run id — is stored in pane options and dies
++/// with the pane, so a session closed and reopened in another tmux session
++/// comes back under a new pane id. A pane-keyed group would leave the old
++/// pane's card stranded in Notification Center with nothing able to replace it,
++/// which is the exact failure the group is meant to prevent. The title survives
++/// that, so the card an agent leaves behind is always replaced by its own next
++/// one.
++///
++/// Two agents on the same repo *and* branch share a group and so replace each
++/// other; that is the accepted cost of surviving pane churn.
++#[cfg(target_os = "macos")]
++fn notification_group(title: &str, pane_id: &str) -> String {
++    let mut slug = String::with_capacity(title.len());
++    let mut pending_sep = false;
++    for c in title.chars() {
++        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
++            if pending_sep && !slug.is_empty() && !slug.ends_with('-') {
++                slug.push('-');
++            }
++            pending_sep = false;
++            slug.push(c);
++        } else {
++            pending_sep = true;
++        }
++    }
++    if slug.is_empty() {
++        pane_id.to_string()
++    } else {
++        slug
++    }
++}
++
++#[cfg(target_os = "macos")]
++fn notifier_args<'a>(
++    title: &'a str,
++    body: &'a str,
++    execute: &'a str,
++    group: &'a str,
++    sound: Option<&'a str>,
++    ignore_dnd: bool,
++) -> Vec<&'a str> {
++    let mut args = vec![
++        "-title", title, "-message", body, "-execute", execute, "-group", group,
++    ];
++    if ignore_dnd {
++        args.push("-ignoreDnD");
++    }
++    if let Some(sound) = sound {
++        args.extend_from_slice(&["-sound", sound]);
++    }
++    args
++}
++
 +fn send_desktop_notification(
 +    title: &str,
 +    body: &str,
 +    sound: Option<&str>,
 +    pane_id: &str,
 +    activate: Option<&str>,
++    ignore_dnd: bool,
 +) -> Result<(), String> {
      #[cfg(target_os = "macos")]
      {
@@ -297,14 +396,14 @@ index 879ce2d..c5cfafa 100644
 +        // optional Homebrew binary, so fall back to AppleScript whenever it is
 +        // missing or fails — a banner without click-to-focus beats no banner.
 +        if let Some(execute) = focus_command(&resolve_in_path("tmux"), pane_id, activate) {
++            let group = notification_group(title, pane_id);
 +            let mut command = Command::new("terminal-notifier");
 +            command
-+                .args(["-title", title, "-message", body, "-execute", &execute])
++                .args(notifier_args(
++                    title, body, &execute, &group, sound, ignore_dnd,
++                ))
 +                .stdout(Stdio::null())
 +                .stderr(Stdio::null());
-+            if let Some(sound) = sound {
-+                command.args(["-sound", sound]);
-+            }
 +            if run_notification_command(
 +                &mut command,
 +                "terminal-notifier",
@@ -319,7 +418,7 @@ index 879ce2d..c5cfafa 100644
          let mut script = format!(
              "display notification \"{}\" with title \"{}\"",
              escape_applescript(body),
-@@ -295,13 +424,13 @@ fn send_desktop_notification(title: &str, body: &str, sound: Option<&str>) -> Re
+@@ -295,13 +508,13 @@ fn send_desktop_notification(title: &str, body: &str, sound: Option<&str>) -> Re
  
      #[cfg(target_os = "windows")]
      {
@@ -335,7 +434,7 @@ index 879ce2d..c5cfafa 100644
          Err("desktop notifications are not supported on this platform".into())
      }
  }
-@@ -392,6 +521,96 @@ fn run_notification_command(
+@@ -392,6 +605,207 @@ fn run_notification_command(
  mod tests {
      use super::*;
  
@@ -410,6 +509,80 @@ index 879ce2d..c5cfafa 100644
 +
 +    #[cfg(target_os = "macos")]
 +    #[test]
++    fn notification_group_is_stable_across_panes() {
++        // The same agent reopened in another tmux session gets a new pane id
++        // but keeps its title, so both land in one group and replace.
++        let title = "frontend (feat/profile-ssh-keys) / claude";
++        assert_eq!(
++            notification_group(title, "%21"),
++            notification_group(title, "%99")
++        );
++        assert_eq!(
++            notification_group(title, "%21"),
++            "frontend-feat-profile-ssh-keys-claude"
++        );
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn notification_group_separates_distinct_agents() {
++        assert_ne!(
++            notification_group("frontend (main) / claude", "%1"),
++            notification_group("devguard (main) / claude", "%1")
++        );
++        assert_ne!(
++            notification_group("frontend (main) / claude", "%1"),
++            notification_group("frontend (other) / claude", "%1")
++        );
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn notification_group_falls_back_to_the_pane_when_the_title_has_no_slug() {
++        assert_eq!(notification_group("", "%21"), "%21");
++        assert_eq!(notification_group("///", "%21"), "%21");
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn notification_group_never_doubles_separators() {
++        assert_eq!(notification_group("a- /b", "%1"), "a-b");
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn notifier_args_group_notifications_by_pane() {
++        assert_eq!(
++            notifier_args(
++                "frontend / claude",
++                "Done.",
++                "tmux switch-client",
++                "%21",
++                None,
++                false
++            ),
++            vec![
++                "-title",
++                "frontend / claude",
++                "-message",
++                "Done.",
++                "-execute",
++                "tmux switch-client",
++                "-group",
++                "%21",
++            ]
++        );
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn notifier_args_appends_the_sound_last() {
++        let args = notifier_args("t", "b", "cmd", "%21", Some("Glass"), false);
++        assert_eq!(&args[args.len() - 2..], &["-sound", "Glass"]);
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
 +    fn resolve_in_path_finds_an_absolute_path() {
 +        // `sh` is guaranteed to exist on a default PATH.
 +        let resolved = resolve_in_path("sh");
@@ -429,38 +602,70 @@ index 879ce2d..c5cfafa 100644
 +        );
 +    }
 +
++    #[test]
++    fn ignore_dnd_is_off_unless_asked_for() {
++        let mut opts = HashMap::new();
++        assert!(
++            !DesktopNotificationSettings::from_tmux_options_with_backend(&opts, true).ignore_dnd
++        );
++
++        opts.insert(tmux::SIDEBAR_NOTIFICATION_IGNORE_DND.into(), "on".into());
++        assert!(
++            DesktopNotificationSettings::from_tmux_options_with_backend(&opts, true).ignore_dnd
++        );
++
++        opts.insert(tmux::SIDEBAR_NOTIFICATION_IGNORE_DND.into(), "off".into());
++        assert!(
++            !DesktopNotificationSettings::from_tmux_options_with_backend(&opts, true).ignore_dnd
++        );
++
++        // Anything unrecognised keeps the safe default rather than waking you.
++        opts.insert(tmux::SIDEBAR_NOTIFICATION_IGNORE_DND.into(), "maybe".into());
++        assert!(
++            !DesktopNotificationSettings::from_tmux_options_with_backend(&opts, true).ignore_dnd
++        );
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn notifier_args_pass_ignore_dnd_only_when_enabled() {
++        assert!(
++            notifier_args("t", "b", "cmd", "g", None, true).contains(&"-ignoreDnD"),
++            "enabled should pass the flag"
++        );
++        assert!(
++            !notifier_args("t", "b", "cmd", "g", None, false).contains(&"-ignoreDnD"),
++            "disabled must not pass the flag"
++        );
++    }
++
      #[test]
      fn settings_parse_bool_and_numbers() {
          let mut opts = HashMap::new();
-diff --git a/src/tmux.rs b/src/tmux.rs
-index 9718930..2bbb9c5 100644
---- a/src/tmux.rs
-+++ b/src/tmux.rs
-@@ -26,10 +26,11 @@ pub use options::{
+diff --git c/src/tmux.rs i/src/tmux.rs
+index 9718930..cc71730 100644
+--- c/src/tmux.rs
++++ i/src/tmux.rs
+@@ -26,7 +26,8 @@ pub use options::{
      SIDEBAR_COLOR_TEXT_INACTIVE, SIDEBAR_COLOR_TEXT_MUTED, SIDEBAR_COLOR_WAIT_REASON,
      SIDEBAR_COLOR_WAITING, SIDEBAR_CURSOR, SIDEBAR_ENABLED, SIDEBAR_FILTER, SIDEBAR_HEADER,
      SIDEBAR_ICON_ALL, SIDEBAR_ICON_BACKGROUND, SIDEBAR_ICON_ERROR, SIDEBAR_ICON_IDLE,
 -    SIDEBAR_ICON_RUNNING, SIDEBAR_ICON_UNKNOWN, SIDEBAR_ICON_WAITING, SIDEBAR_NOTIFICATION_SOUND,
--    SIDEBAR_NOTIFICATIONS, SIDEBAR_NOTIFICATIONS_EVENTS, SIDEBAR_PET, SIDEBAR_PID,
--    SIDEBAR_POSITION, SIDEBAR_REPO_FILTER, SIDEBAR_WIDTH, get_all_global_options, get_option,
--    get_pane_option_value, set_pane_option, unset_pane_option,
 +    SIDEBAR_ICON_RUNNING, SIDEBAR_ICON_UNKNOWN, SIDEBAR_ICON_WAITING,
-+    SIDEBAR_NOTIFICATION_ACTIVATE, SIDEBAR_NOTIFICATION_SOUND, SIDEBAR_NOTIFICATIONS,
-+    SIDEBAR_NOTIFICATIONS_EVENTS, SIDEBAR_PET, SIDEBAR_PID, SIDEBAR_POSITION, SIDEBAR_REPO_FILTER,
-+    SIDEBAR_WIDTH, get_all_global_options, get_option, get_pane_option_value, set_pane_option,
-+    unset_pane_option,
- };
- pub use panes::{
-     find_active_pane, focused_pane_path, get_pane_path, get_sidebar_pane_info,
-diff --git a/src/tmux/options.rs b/src/tmux/options.rs
-index 079b21e..d866cb8 100644
---- a/src/tmux/options.rs
-+++ b/src/tmux/options.rs
-@@ -105,6 +105,7 @@ pub const SIDEBAR_NOTIFICATIONS: &str = "@sidebar_notifications";
++    SIDEBAR_NOTIFICATION_ACTIVATE, SIDEBAR_NOTIFICATION_IGNORE_DND, SIDEBAR_NOTIFICATION_SOUND,
+     SIDEBAR_NOTIFICATIONS, SIDEBAR_NOTIFICATIONS_EVENTS, SIDEBAR_PET, SIDEBAR_PID,
+     SIDEBAR_POSITION, SIDEBAR_REPO_FILTER, SIDEBAR_WIDTH, get_all_global_options, get_option,
+     get_pane_option_value, set_pane_option, unset_pane_option,
+diff --git c/src/tmux/options.rs i/src/tmux/options.rs
+index 079b21e..1fb6eeb 100644
+--- c/src/tmux/options.rs
++++ i/src/tmux/options.rs
+@@ -105,6 +105,8 @@ pub const SIDEBAR_NOTIFICATIONS: &str = "@sidebar_notifications";
  /// `/System/Library/Sounds` (e.g. `Glass`); on Linux it is a freedesktop sound
  /// name passed as a hint. Unset or `off` keeps notifications silent.
  pub const SIDEBAR_NOTIFICATION_SOUND: &str = "@sidebar_notification_sound";
 +pub const SIDEBAR_NOTIFICATION_ACTIVATE: &str = "@sidebar_notification_activate";
++pub const SIDEBAR_NOTIFICATION_IGNORE_DND: &str = "@sidebar_notification_ignore_dnd";
  pub const SIDEBAR_NOTIFICATIONS_EVENTS: &str = "@sidebar_notifications_events";
  
  pub const SIDEBAR_COLOR_ACCENT: &str = "@sidebar_color_accent";

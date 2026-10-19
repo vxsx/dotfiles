@@ -25,6 +25,19 @@ function change_background() {
         mode="dark"
     fi
 
+    # Claude Code's `auto` theme cannot ask the terminal for its background --
+    # there is no OSC 11 query in the binary at all. It only reads COLORFGBG,
+    # takes the last ';'-separated field, and calls it dark when that number is
+    # <= 6 or == 8, light otherwise; unset/empty/non-numeric means "no signal"
+    # and it falls back to light. Ghostty never sets COLORFGBG, so `auto` was
+    # always resolving light. Export it here -- this file is sourced by every
+    # interactive shell, so each new shell (and any `claude` launched from it)
+    # starts on the correct theme.
+    case $mode in
+        dark)  export COLORFGBG="15;0" ;;
+        light) export COLORFGBG="0;15" ;;
+    esac
+
     # change tmux (only if tmux server is running)
     #
     # NOTE: this file is sourced by oh-my-zsh (ZSH_CUSTOM) in *every*

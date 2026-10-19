@@ -115,5 +115,15 @@
 	helper = 
 	helper = !/opt/homebrew/bin/gh auth git-credential
 [credential "https://gist.github.com"]
-	helper = 
+	helper =
 	helper = !/opt/homebrew/bin/gh auth git-credential
+
+# Must stay after [user] above: includes are applied in order and the last
+# value wins. Keyed on the remote URL rather than a directory, so a clone in
+# any path (or on a new machine) still gets the devguard identity.
+[includeIf "hasconfig:remote.*.url:git@github.com:devguardch/**"]
+    path = ~/.dotfiles/gitconfig-devguard
+[includeIf "hasconfig:remote.*.url:https://github.com/devguardch/**"]
+    path = ~/.dotfiles/gitconfig-devguard
+[includeIf "hasconfig:remote.*.url:github:devguardch/**"]
+    path = ~/.dotfiles/gitconfig-devguard

@@ -79,6 +79,17 @@ Ordering note for anyone editing this: `cmd_toggle_all`'s open branch sets the
 flag *before* its `--create-only` loop. Setting it afterwards makes "enable
 everywhere" a no-op, since each call would still read `off`.
 
+**Dormant since 2026-08-01.** `~/.dotfiles/tmux.conf` now sets
+`@sidebar_auto_create off`, so `auto_create_is_tracked()` never returns true and
+this patch changes nothing at runtime. `track` was adopted to keep the
+`after-new-window` split out of tmuxinator's `select-layout`, but it is a race:
+it only suppresses auto-create while `@sidebar_enabled` is off, which needed a
+shell wrapper (`~/.dotfiles/zsh/tmux-layout-guard.zsh`, now deleted) to flip the
+option around each project build and guess how long to hold it. `off` is read by
+`agent-sidebar.conf` at load time and never registers the hook at all, so there
+is nothing to time. Keep the patch if you might want `track` back; it is
+otherwise safe to drop.
+
 ## `0005-multi-profile-sessions.patch`
 
 Local only. Two fixes for running a second Claude Code profile
@@ -230,6 +241,54 @@ Both the pane id and the bundle id are interpolated into a shell command, so
 both are restricted to `[A-Za-z0-9._%-]` and dropped otherwise. A tmux option is
 attacker-controllable in principle, and `-execute` runs through a shell.
 
+**`-group <pane_id>` caps the backlog** (added 2026-08-14). Dismissing a banner
+— the X or a click on the body — removes it permanently, but a banner only
+becomes dismissible if someone is at the screen. One that arrives while you are
+away retires into Notification Center on its own and stays there forever;
+nothing expires it. So an unattended agent run left one card per turn, and
+opening Notification Center showed the whole pile at once. That reads as the
+same notifications arriving over and over, but nothing is ever re-sent: the
+plugin holds no message history it could replay, and each card is a distinct
+original delivery.
+
+`terminal-notifier -group ID` removes an older notification sharing the ID, so
+keying on the pane caps each agent at one card — its latest state, and the one
+whose `-execute` still points somewhere worth going. This does not depend on the
+user dismissing anything, which is the point: the pile-up happens precisely when
+nobody is there to dismiss.
+
+The group is a slug of the **title** (`repo (branch) / agent`), not the pane id.
+Every other scrap of an agent's identity — the dedupe stamp, the notification run
+id — lives in pane options and dies with the pane, so a session reopened in
+another tmux session returns under a new pane id. A pane-keyed group would strand
+the old pane's card with nothing able to replace it, which is the exact failure
+the group exists to prevent. Cost: two agents on the same repo *and* branch share
+a group and replace each other.
+
+**`@sidebar_notification_ignore_dnd`** (default `off`) passes terminal-notifier's
+`-ignoreDnD`. A macOS Focus does not block *delivery*, only *presentation*:
+notifications raised during one are stored with `presented = 0` and all land on
+screen together when it lifts. On a machine with a scheduled Sleep Focus that
+means an evening's agent turns stay invisible until morning and then arrive as a
+pile — which reads as notifications repeating, though nothing was ever re-sent.
+Off by default because turning it on lets agents wake you.
+
+Diagnosing this: `terminal-notifier -list ALL` prints GroupID and a delivery
+timestamp, but its deprecated `NSUserNotificationCenter` API **undercounts** —
+observed showing 1 while the store held 6. Query the store instead, which also
+exposes `presented`:
+
+```sh
+sqlite3 ~/Library/Group\ Containers/group.com.apple.usernoted/db2/db \
+  "SELECT r.rec_id, datetime(r.delivered_date+978307200,'unixepoch','localtime'), r.presented
+   FROM record r JOIN app a ON a.app_id=r.app_id
+   WHERE a.identifier LIKE '%terminal-notifier%' ORDER BY r.delivered_date;"
+```
+
+`presented = 0` means Focus swallowed it. Spread-out original timestamps mean
+nothing was re-sent. Verified 2026-08-14 that both an X-click and a body-click
+drop the entry immediately, so dismissal is never the culprit.
+
 Like 0003 this is on the hook path, so it takes effect immediately — no sidebar
 restart.
 
@@ -299,3 +358,35 @@ so an update also changes the directory name.
 Stock v0.13.0 binaries are kept as `bin/tmux-agent-sidebar.orig-v0.13.0` in both
 the TPM directory and the Claude plugin cache, so you can revert without
 rebuilding.
+
+## `0010-hide-worktree-spawn-and-branch-row.patch`
+
+Local only. Two independent display options, both defaulting to upstream
+behaviour (`on`), so this patch changes nothing until you opt out.
+
+**`@sidebar_worktree_spawn off`** stops the repo header rendering its
+right-aligned `+` and stops `repo_spawn_targets` being registered, so the
+sidebar's own worktree flow cannot be reached by mouse. Wanted when worktrees
+come from project tooling (`cp-wt`, `dg-wt`) — an unused button one mis-click
+from creating a worktree is worse than no button. The `spawn` CLI subcommand and
+the input popup are left intact; only the affordance goes.
+
+**`@sidebar_branch_row off`** drops the second line of every agent row, so each
+pane is exactly one line. Named for the row, not the branch, because that line
+also carries detected dev-server ports and the trailing `×` that removes a
+sidebar-spawned worktree — all three go together, and a name saying "branch"
+would misdescribe it.
+
+Implementation note worth preserving: the branch row is suppressed from
+`row_collector` by passing `render_pane_lines_with_ports` a default
+`PaneGitInfo` and `ports: None`, **not** by adding a parameter. `git_info` and
+`ports` feed nothing else in that function — verified — and the row only emits
+when it has a branch or a port, so handing it neither is exactly equivalent.
+The alternative would have threaded a flag through an 11-argument signature and
+its two dozen call sites, tripling the size of a patch that has to be reapplied
+after every upstream update. The remove-`×` click target is gated on the flag
+directly, since its line no longer exists.
+
+Both are read once at startup in `app/setup.rs`, like `@sidebar_header`, so
+changing them needs a sidebar restart (`prefix + E` off/on) — unlike the
+hook-path options (0003, 0009), which take effect immediately.

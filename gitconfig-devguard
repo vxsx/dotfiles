@@ -1,0 +1,10 @@
+# Identity for devguard repos. Pulled in by the hasconfig:remote.*.url
+# includeIf blocks at the end of ~/.dotfiles/gitconfig, so it applies to any
+# clone pointing at github.com/devguardch/* no matter where it lives on disk.
+#
+# Exists because the global default is still a divio address, and GitHub
+# attributes commits by email: a clone that misses this ends up with
+# vadim.sikora@divio.com on its commits.
+[user]
+    email = vadim.sikora@devguard.ch
+    signingkey = vadim.sikora@devguard.ch
