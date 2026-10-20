@@ -35,8 +35,9 @@ map a click to a list line. With the header hidden those rows are list content,
 so the offset comes from `AppState::header_rows()` instead.
 
 Caveat: with the header hidden there is no visible indication of the active
-status filter. If the sidebar ever looks empty, check it — phantom mouse events
-during pane resizes can flip it:
+status filter. If the sidebar ever looks empty, check it. The likeliest culprit
+is not phantom mouse events but `cargo test` run inside tmux (see *Running the
+tests* below), which leaves `@sidebar_filter` at `error`:
 
 ```sh
 tmux show -gv @sidebar_filter   # expect: all
@@ -316,7 +317,7 @@ ln -s ~/.tmux/plugins/tmux-agent-sidebar/bin/tmux-agent-sidebar "$CACHE/bin/tmux
 
 ```sh
 cd ~/.tmux/plugins/tmux-agent-sidebar
-for p in ~/.dotfiles/patches/tmux-agent-sidebar/000*.patch; do git apply "$p"; done
+for p in ~/.dotfiles/patches/tmux-agent-sidebar/0*.patch; do git apply "$p"; done
 cargo build --release
 # bin/ takes precedence over target/release/ for both the tmux launcher and
 # hook.sh, so the build has to be copied over it — and re-signed, or macOS
@@ -327,6 +328,22 @@ codesign --force --sign - bin/tmux-agent-sidebar
 
 Then restart the sidebars (`prefix + E` off, `prefix + E` on) — the binary and
 all `@sidebar_*` display options are read once at sidebar startup.
+
+## Running the tests
+
+**Never run `cargo test` where it can reach your tmux server.** Upstream's
+`run_tmux` has no test guard, so tests send real commands to whatever server
+`$TMUX` or the default socket points at: they set `@sidebar_filter` /
+`@sidebar_cursor` / `@sidebar_repo_filter` and can select panes and windows.
+Run them with a `tmux` on `PATH` that always fails, which is what CI sees:
+
+```sh
+mkdir -p /tmp/notmux && printf '#!/bin/sh\nexit 1\n' > /tmp/notmux/tmux && chmod +x /tmp/notmux/tmux
+env -u TMUX -u TMUX_PANE PATH="/tmp/notmux:$PATH" cargo test
+```
+
+Do not "isolate" with `TMUX_TMPDIR`: `$TMUX`, when set, wins over it, so any
+cleanup step aimed at the temp server (`kill-server`) hits the live one.
 
 ## Claude Code plugin cache (matters for notifications)
 
@@ -390,3 +407,59 @@ directly, since its line no longer exists.
 Both are read once at startup in `app/setup.rs`, like `@sidebar_header`, so
 changing them needs a sidebar restart (`prefix + E` off/on) — unlike the
 hook-path options (0003, 0009), which take effect immediately.
+
+## `0011-collapsible-repo-groups.patch`
+
+Local only. Click a repo-group header — or select it with j/k and press Enter
+— to fold the group down to that one line, with its agent count after the name
+(`▶ devguard (8)`); do it again to unfold. Every header starts with a
+disclosure triangle, `▼` expanded and `▶` folded, in the header's own colour.
+(The filled pair, the size of the `▷` response marker: the small `▾`/`▸` were
+too faint to read.) That is the one change visible without interacting, and
+the reason this patch touches ~70 inline snapshots: each expanded header in
+them gained `▼ `. (`cargo insta accept` also rewrites every `@r"` it touches to
+`@"`; those were reverted so the patch carries only the triangle.)
+
+**Shared, like the filter and cursor.** The folded set lives in
+`@sidebar_collapsed`, one group name per line, so folding in one window folds
+it in every sidebar. Another sidebar picks the change up when its window
+becomes active again (the same `load_from_tmux` path the filter uses), and a
+restarted sidebar starts with it. It does not survive a tmux server restart.
+Names, not indices, so a group that disappears and comes back is still folded.
+
+Newline is the separator because names are repo basenames *or raw paths*, so a
+space, `,` or `|` can occur inside one. `show -g` prints a multi-line value
+escaped (`\n`, and `\"`/`\$` too) and `get_all_global_options` does not unescape,
+so `load_from_tmux` re-reads this one option raw with `show -gv`.
+
+**Folded agents leave navigation too.** `rebuild_row_targets` skips them, so
+j/k and the global cursor index only visible rows, and the row collector's
+`row_index` skips them identically — the two must agree or the highlight lands
+on the wrong row. Toggling keeps the selection on the same agent by pane id
+rather than by index; plain clamping would slide it onto a different agent
+when a group above it folds.
+
+**Debounced** with the filter bar's 150 ms window, so a burst of clicks folds
+once instead of flapping. With `@sidebar_header off` the first group's header
+is screen row 0.
+
+**Keyboard: j/k stop on headers.** Headers are *not* added to
+`pane_row_targets`; that would renumber every agent row and break upstream's
+navigation tests and snapshots wholesale. Instead `rebuild_row_targets` also
+builds `nav_rows` (headers and agents in screen order, agents as indices into
+`pane_row_targets`), j/k walk that, and a selected header lives in
+`focus_state.selected_header` (local to the sidebar, not shared). While a header
+is selected the agent cursor is kept but not highlighted, Enter folds/unfolds,
+and `n` / `x` do nothing (silently — no "no pane selected" flash). A mouse
+click on an agent leaves the header. If every group is folded there are no
+agent rows, and j/k enter the list at the first/last header.
+
+The count is the only signal while folded: a waiting agent in a folded group
+does not show (desktop notifications still fire).
+
+Tests are in `tests/state_tests.rs` (render, click the drawn header, re-render),
+plus `render_rows` in `tests/test_helpers.rs`: `render_to_string` drops blank
+rows, so its line numbers are not click rows.
+
+Read at render time, so unlike 0002/0010 there is no option to restart for —
+but the binary itself needs the usual sidebar restart after a rebuild.

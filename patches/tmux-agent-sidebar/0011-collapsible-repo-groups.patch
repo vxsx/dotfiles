@@ -1,0 +1,1872 @@
+diff --git i/src/app/input.rs w/src/app/input.rs
+index 40ee254..698698a 100644
+--- i/src/app/input.rs
++++ w/src/app/input.rs
+@@ -149,7 +149,7 @@ pub(super) fn handle_key_event(
+         }
+         KeyCode::Enter => {
+             if state.focus_state.focus == Focus::Panes {
+-                state.activate_selected_pane();
++                state.activate_selection();
+             }
+         }
+         // Unlike h/l this has no focus guard, so any stray Tab reaching the
+@@ -178,7 +178,7 @@ fn pane_nav_down(state: &mut AppState) {
+             state.focus_state.focus = Focus::Panes;
+         }
+         Focus::Panes => {
+-            if state.move_pane_selection(1) {
++            if state.move_selection(1) {
+                 state.global.queue_cursor_save();
+             } else {
+                 state.focus_state.focus = Focus::ActivityLog;
+@@ -192,7 +192,7 @@ fn pane_nav_up(state: &mut AppState) {
+     match state.focus_state.focus {
+         Focus::Filter => {}
+         Focus::Panes => {
+-            if state.move_pane_selection(-1) {
++            if state.move_selection(-1) {
+                 state.global.queue_cursor_save();
+             } else {
+                 state.focus_state.focus = Focus::Filter;
+diff --git i/src/state.rs w/src/state.rs
+index 7fac479..d05af42 100644
+--- i/src/state.rs
++++ w/src/state.rs
+@@ -22,7 +22,9 @@ pub use activity::ActivityState;
+ pub use filter::{RepoFilter, StatusFilter};
+ pub use focus::{Focus, FocusState};
+ pub use global::GlobalState;
+-pub use layout::{FrameLayout, HyperlinkOverlay, RepoSpawnTarget, RowTarget, SpawnRemoveTarget};
++pub use layout::{
++    FrameLayout, HyperlinkOverlay, NavRow, RepoSpawnTarget, RowTarget, SpawnRemoveTarget,
++};
+ pub(crate) use notices::debug_forced_display;
+ pub use notices::{ClaudePluginNotice, NoticesCopyTarget, NoticesMissingHookGroup, NoticesState};
+ pub use pane_runtime::{PaneRuntimeMap, PaneRuntimeState};
+diff --git i/src/state/focus.rs w/src/state/focus.rs
+index 9f0dc88..f93254e 100644
+--- i/src/state/focus.rs
++++ w/src/state/focus.rs
+@@ -15,6 +15,11 @@ pub struct FocusState {
+     pub focus: Focus,
+     pub focused_pane_id: Option<String>,
+     pub prev_focused_pane_id: Option<String>,
++    /// Repo-group header the keyboard cursor is on, if any. j/k walk headers
++    /// and agents in screen order; while a header is selected the agent
++    /// cursor (`selected_pane_row`) is kept but not highlighted. Local to
++    /// this sidebar.
++    pub selected_header: Option<String>,
+ }
+ 
+ impl FocusState {
+@@ -24,6 +29,7 @@ impl FocusState {
+             focus: Focus::Panes,
+             focused_pane_id: None,
+             prev_focused_pane_id: None,
++            selected_header: None,
+         }
+     }
+ }
+@@ -65,6 +71,51 @@ impl AppState {
+         }
+     }
+ 
++    /// Move the keyboard cursor over headers and agents in screen order.
++    /// Returns true if moved, false if at boundary.
++    pub fn move_selection(&mut self, delta: isize) -> bool {
++        use super::layout::NavRow;
++        let nav = &self.layout.nav_rows;
++        if nav.is_empty() {
++            return self.move_pane_selection(delta);
++        }
++        let current = match &self.focus_state.selected_header {
++            Some(name) => nav
++                .iter()
++                .position(|row| matches!(row, NavRow::Header(n) if n == name)),
++            None => nav
++                .iter()
++                .position(|row| *row == NavRow::Pane(self.global.selected_pane_row)),
++        };
++        // Off the list (every group folded, so no agent row): enter it at
++        // the end the key points away from.
++        let next = match current {
++            Some(i) => i as isize + delta,
++            None if delta > 0 => 0,
++            None => nav.len() as isize - 1,
++        };
++        if next < 0 || next as usize >= nav.len() {
++            return false;
++        }
++        match nav[next as usize].clone() {
++            NavRow::Header(name) => self.focus_state.selected_header = Some(name),
++            NavRow::Pane(row) => {
++                self.focus_state.selected_header = None;
++                self.global.selected_pane_row = row;
++            }
++        }
++        true
++    }
++
++    /// Enter: fold/unfold a selected header, otherwise jump to the agent.
++    pub fn activate_selection(&mut self) {
++        if let Some(name) = self.focus_state.selected_header.clone() {
++            self.toggle_group_collapsed(&name);
++        } else {
++            self.activate_selected_pane();
++        }
++    }
++
+     /// Move agent selection. Returns true if moved, false if at boundary.
+     pub fn move_pane_selection(&mut self, delta: isize) -> bool {
+         if self.layout.pane_row_targets.is_empty() {
+diff --git i/src/state/global.rs w/src/state/global.rs
+index f897e81..989cb7b 100644
+--- i/src/state/global.rs
++++ w/src/state/global.rs
+@@ -1,4 +1,4 @@
+-use std::collections::HashMap;
++use std::collections::{BTreeSet, HashMap};
+ use std::time::Instant;
+ 
+ use crate::tmux;
+@@ -11,12 +11,16 @@ pub struct GlobalState {
+     pub status_filter: StatusFilter,
+     pub selected_pane_row: usize,
+     pub repo_filter: RepoFilter,
++    /// Repo groups folded down to their header line.
++    pub collapsed_groups: BTreeSet<String>,
+     /// Last filter value successfully written to tmux.
+     last_saved_filter: StatusFilter,
+     /// Last cursor value successfully written to tmux.
+     last_saved_cursor: usize,
+     /// Last repo filter value successfully written to tmux.
+     last_saved_repo_filter: RepoFilter,
++    /// Last collapsed set successfully written to tmux.
++    last_saved_collapsed: BTreeSet<String>,
+     /// When the selected cursor was last changed and still needs persisting.
+     pending_cursor_save_since: Option<Instant>,
+ }
+@@ -36,6 +40,8 @@ impl GlobalState {
+             last_saved_filter: StatusFilter::All,
+             last_saved_cursor: 0,
+             last_saved_repo_filter: RepoFilter::All,
++            collapsed_groups: BTreeSet::new(),
++            last_saved_collapsed: BTreeSet::new(),
+             pending_cursor_save_since: None,
+         }
+     }
+@@ -115,10 +121,47 @@ impl GlobalState {
+         }
+     }
+ 
++    /// `@sidebar_collapsed` value for the current collapsed set: one group
++    /// name per line. Names are repo basenames or raw paths, so a newline is
++    /// the one separator that cannot occur inside one.
++    pub fn collapsed_value(&self) -> String {
++        self.collapsed_groups
++            .iter()
++            .map(String::as_str)
++            .collect::<Vec<_>>()
++            .join("\n")
++    }
++
++    /// Save the collapsed set to its tmux global variable.
++    pub fn save_collapsed(&mut self) {
++        if tmux::run_tmux(&[
++            "set",
++            "-g",
++            tmux::SIDEBAR_COLLAPSED,
++            &self.collapsed_value(),
++        ])
++        .is_some()
++        {
++            self.last_saved_collapsed = self.collapsed_groups.clone();
++        }
++    }
++
+     /// Load all global state from tmux variables.
+     /// Called at startup and on SIGUSR1 (pane focus change).
+     pub fn load_from_tmux(&mut self) {
+-        let opts = tmux::get_all_global_options();
++        let mut opts = tmux::get_all_global_options();
++        // `show -g` escapes a multi-line value (`\n`, `\"`, `\$`), and the
++        // shared parser does not undo that. Re-read this one raw.
++        if opts.contains_key(tmux::SIDEBAR_COLLAPSED) {
++            match tmux::run_tmux(&["show", "-gv", tmux::SIDEBAR_COLLAPSED]) {
++                Some(raw) => {
++                    opts.insert(tmux::SIDEBAR_COLLAPSED.to_string(), raw);
++                }
++                None => {
++                    opts.remove(tmux::SIDEBAR_COLLAPSED);
++                }
++            }
++        }
+         self.apply_all(&opts);
+     }
+ 
+@@ -151,6 +194,17 @@ impl GlobalState {
+             self.selected_pane_row = n;
+             self.last_saved_cursor = n;
+         }
++        if let Some(raw) = opts.get(tmux::SIDEBAR_COLLAPSED) {
++            let tmux_collapsed: BTreeSet<String> = raw
++                .lines()
++                .filter(|name| !name.is_empty())
++                .map(str::to_string)
++                .collect();
++            if tmux_collapsed != self.last_saved_collapsed {
++                self.collapsed_groups = tmux_collapsed.clone();
++                self.last_saved_collapsed = tmux_collapsed;
++            }
++        }
+         if let Some(repo_str) = opts.get(tmux::SIDEBAR_REPO_FILTER) {
+             let tmux_repo = RepoFilter::from_label(repo_str);
+             if tmux_repo != self.last_saved_repo_filter {
+diff --git i/src/state/layout.rs w/src/state/layout.rs
+index f3f8aa4..d359929 100644
+--- i/src/state/layout.rs
++++ w/src/state/layout.rs
+@@ -5,6 +5,15 @@ pub struct RowTarget {
+     pub pane_id: String,
+ }
+ 
++/// One stop of the keyboard cursor, in screen order: a repo-group header or
++/// an agent (an index into `pane_row_targets`). Agent indices are unchanged
++/// by headers, so everything keyed on `selected_pane_row` keeps working.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub enum NavRow {
++    Header(String),
++    Pane(usize),
++}
++
+ /// Click target for the `+` button rendered at the right edge of each
+ /// repo-group header in the agents panel. Clicking it opens the spawn
+ /// modal prefilled for that repo.
+@@ -45,10 +54,16 @@ pub struct FrameLayout {
+     /// Filtered pane list, in the order the UI rendered them. Index
+     /// matches `GlobalState::selected_pane_row`.
+     pub pane_row_targets: Vec<RowTarget>,
++    /// Headers and agents in screen order, for j/k. Built with
++    /// `pane_row_targets`.
++    pub nav_rows: Vec<NavRow>,
+     /// Maps each rendered text line in the agents panel back to a row in
+     /// `pane_row_targets`. `None` for header/blank lines that should not
+     /// route clicks to a pane.
+     pub line_to_row: Vec<Option<usize>>,
++    /// List line of each rendered repo-group header, with the group name.
++    /// A click on one of these lines folds or unfolds that group.
++    pub group_header_lines: Vec<(usize, String)>,
+     /// X column of the repo filter button in the secondary header. `None`
+     /// when the button is hidden. Used for click hit-testing.
+     pub repo_button_col: Option<u16>,
+@@ -87,18 +102,46 @@ impl AppState {
+         }
+ 
+         self.layout.pane_row_targets.clear();
++        self.layout.nav_rows.clear();
+         for group in &self.repo_groups {
+             if !self.global.repo_filter.matches_group(&group.name) {
+                 continue;
+             }
++            // Same rule as the row collector: a group with no agent passing
++            // the status filter is not drawn, so it has no header to stop on.
++            if !group
++                .panes
++                .iter()
++                .any(|(pane, _)| self.global.status_filter.matches(&pane.status))
++            {
++                continue;
++            }
++            self.layout
++                .nav_rows
++                .push(NavRow::Header(group.name.clone()));
++            if self.global.collapsed_groups.contains(&group.name) {
++                continue;
++            }
+             for (pane, _) in &group.panes {
+                 if self.global.status_filter.matches(&pane.status) {
++                    self.layout
++                        .nav_rows
++                        .push(NavRow::Pane(self.layout.pane_row_targets.len()));
+                     self.layout.pane_row_targets.push(RowTarget {
+                         pane_id: pane.pane_id.clone(),
+                     });
+                 }
+             }
+         }
++        if let Some(name) = &self.focus_state.selected_header
++            && !self
++                .layout
++                .nav_rows
++                .iter()
++                .any(|row| matches!(row, NavRow::Header(n) if n == name))
++        {
++            self.focus_state.selected_header = None;
++        }
+         if self.global.selected_pane_row >= self.layout.pane_row_targets.len()
+             && !self.layout.pane_row_targets.is_empty()
+         {
+@@ -106,6 +149,49 @@ impl AppState {
+         }
+     }
+ 
++    /// Fold or unfold a repo group, everywhere: the set is shared through
++    /// `@sidebar_collapsed`. Selection stays on the same agent when rows
++    /// above it appear or disappear.
++    pub fn toggle_group_collapsed(&mut self, name: &str) {
++        let selected = self
++            .layout
++            .pane_row_targets
++            .get(self.global.selected_pane_row)
++            .map(|t| t.pane_id.clone());
++        if !self.global.collapsed_groups.remove(name) {
++            self.global.collapsed_groups.insert(name.to_string());
++        }
++        self.global.save_collapsed();
++        self.rebuild_row_targets();
++        if let Some(id) = selected
++            && let Some(row) = self
++                .layout
++                .pane_row_targets
++                .iter()
++                .position(|t| t.pane_id == id)
++            && row != self.global.selected_pane_row
++        {
++            self.global.selected_pane_row = row;
++            self.global.queue_cursor_save();
++        }
++    }
++
++    /// Header click: same debounce as the filter bar, so a burst of phantom
++    /// clicks during a resize folds a group once instead of flapping it.
++    fn handle_group_header_click(&mut self, name: &str) {
++        const DEBOUNCE_MS: u128 = 150;
++        let now = std::time::Instant::now();
++        if now
++            .duration_since(self.timers.last_group_toggle)
++            .as_millis()
++            < DEBOUNCE_MS
++        {
++            return;
++        }
++        self.timers.last_group_toggle = now;
++        self.toggle_group_collapsed(name);
++    }
++
+     /// Handle mouse scroll event, routing to agents or bottom panel based on Y position.
+     pub fn handle_mouse_scroll(
+         &mut self,
+@@ -280,7 +366,18 @@ impl AppState {
+ 
+         let line_index =
+             (row as usize).saturating_sub(self.header_rows()) + self.scrolls.panes.offset;
++        if let Some(name) = self
++            .layout
++            .group_header_lines
++            .iter()
++            .find(|(line, _)| *line == line_index)
++            .map(|(_, name)| name.clone())
++        {
++            self.handle_group_header_click(&name);
++            return;
++        }
+         if let Some(Some(agent_row)) = self.layout.line_to_row.get(line_index) {
++            self.focus_state.selected_header = None;
+             self.global.selected_pane_row = *agent_row;
+             self.global.queue_cursor_save();
+             self.activate_selected_pane();
+diff --git i/src/state/popup.rs w/src/state/popup.rs
+index 13d959c..6a78b8f 100644
+--- i/src/state/popup.rs
++++ w/src/state/popup.rs
+@@ -224,6 +224,10 @@ impl AppState {
+     }
+ 
+     pub fn open_spawn_input_from_selection(&mut self) {
++        // A group header is selected, not an agent: nothing to act on.
++        if self.focus_state.selected_header.is_some() {
++            return;
++        }
+         let Some(pane) = self.selected_pane() else {
+             self.set_flash("spawn: no pane selected");
+             return;
+@@ -427,6 +431,10 @@ impl AppState {
+     /// but only if it was created by the sidebar's spawn flow. Otherwise
+     /// flashes an error so the user knows nothing happened.
+     pub fn open_remove_confirm(&mut self) {
++        // A group header is selected, not an agent: nothing to act on.
++        if self.focus_state.selected_header.is_some() {
++            return;
++        }
+         let Some(pane) = self.selected_pane() else {
+             self.set_flash("remove: no pane selected");
+             return;
+diff --git i/src/state/timers.rs w/src/state/timers.rs
+index fb3c806..3a078db 100644
+--- i/src/state/timers.rs
++++ w/src/state/timers.rs
+@@ -12,6 +12,8 @@ use std::time::Instant;
+ pub struct RefreshTimers {
+     /// Last time a mouse click was processed on the filter bar (debounce).
+     pub last_filter_click: Instant,
++    /// Last time a repo-group header click toggled a collapse (debounce).
++    pub last_group_toggle: Instant,
+     /// Timestamp of the last port/command scan.
+     pub last_port_refresh: Instant,
+     /// Whether the first port scan has completed; the first scan must
+@@ -26,6 +28,7 @@ impl Default for RefreshTimers {
+         let now = Instant::now();
+         Self {
+             last_filter_click: now,
++            last_group_toggle: now,
+             last_port_refresh: now,
+             port_scan_initialized: false,
+             last_bg_shell_sweep: None,
+diff --git i/src/tmux.rs w/src/tmux.rs
+index 11bb3d7..7a31f08 100644
+--- i/src/tmux.rs
++++ w/src/tmux.rs
+@@ -15,9 +15,9 @@ pub use options::{
+     PANE_PERMISSION_MODE, PANE_PROMPT, PANE_PROMPT_SOURCE, PANE_ROLE, PANE_SESSION_ID,
+     PANE_STARTED_AT, PANE_STATUS, PANE_SUBAGENTS, PANE_WAIT_REASON, PANE_WORKTREE_BRANCH,
+     PANE_WORKTREE_NAME, SIDEBAR_AUTO_CREATE, SIDEBAR_BOTTOM_HEIGHT, SIDEBAR_BRANCH_ROW,
+-    SIDEBAR_COLOR_ACCENT, SIDEBAR_COLOR_ACTIVITY_TIMESTAMP, SIDEBAR_COLOR_AGENT_CLAUDE,
+-    SIDEBAR_COLOR_AGENT_CODEX, SIDEBAR_COLOR_AGENT_OPENCODE, SIDEBAR_COLOR_ALL,
+-    SIDEBAR_COLOR_BORDER, SIDEBAR_COLOR_BRANCH, SIDEBAR_COLOR_COMMIT_HASH,
++    SIDEBAR_COLLAPSED, SIDEBAR_COLOR_ACCENT, SIDEBAR_COLOR_ACTIVITY_TIMESTAMP,
++    SIDEBAR_COLOR_AGENT_CLAUDE, SIDEBAR_COLOR_AGENT_CODEX, SIDEBAR_COLOR_AGENT_OPENCODE,
++    SIDEBAR_COLOR_ALL, SIDEBAR_COLOR_BORDER, SIDEBAR_COLOR_BRANCH, SIDEBAR_COLOR_COMMIT_HASH,
+     SIDEBAR_COLOR_DIFF_ADDED, SIDEBAR_COLOR_DIFF_DELETED, SIDEBAR_COLOR_ERROR,
+     SIDEBAR_COLOR_FILE_CHANGE, SIDEBAR_COLOR_FILTER_INACTIVE, SIDEBAR_COLOR_IDLE,
+     SIDEBAR_COLOR_PET_BODY, SIDEBAR_COLOR_PET_EYE, SIDEBAR_COLOR_PORT, SIDEBAR_COLOR_PR_LINK,
+diff --git i/src/tmux/options.rs w/src/tmux/options.rs
+index 74c5fb7..13b3718 100644
+--- i/src/tmux/options.rs
++++ w/src/tmux/options.rs
+@@ -88,6 +88,9 @@ pub const SIDEBAR_POSITION: &str = "@sidebar_position";
+ pub const SIDEBAR_FILTER: &str = "@sidebar_filter";
+ pub const SIDEBAR_CURSOR: &str = "@sidebar_cursor";
+ pub const SIDEBAR_REPO_FILTER: &str = "@sidebar_repo_filter";
++/// Repo groups folded down to their header, one name per line. Shared by
++/// every sidebar instance, like the filter and cursor.
++pub const SIDEBAR_COLLAPSED: &str = "@sidebar_collapsed";
+ pub const SIDEBAR_BOTTOM_HEIGHT: &str = "@sidebar_bottom_height";
+ /// When `off`, the two header rows (status filter bar + repo/notices row)
+ /// are not rendered and the agent list starts at the top of the sidebar.
+diff --git i/src/ui/panes.rs w/src/ui/panes.rs
+index c146979..5c2b3ce 100644
+--- i/src/ui/panes.rs
++++ w/src/ui/panes.rs
+@@ -448,12 +448,23 @@ fn compute_scroll_offset(state: &mut AppState, total_lines: usize, list_area: Re
+     if state.focus_state.sidebar_focused && state.focus_state.focus == Focus::Panes {
+         let mut first_line: Option<usize> = None;
+         let mut last_line: Option<usize> = None;
+-        for (i, mapping) in state.layout.line_to_row.iter().enumerate() {
+-            if *mapping == Some(state.global.selected_pane_row) {
+-                if first_line.is_none() {
+-                    first_line = Some(i);
++        if let Some(name) = &state.focus_state.selected_header {
++            // A selected group header is a single line.
++            first_line = state
++                .layout
++                .group_header_lines
++                .iter()
++                .find(|(_, group)| group == name)
++                .map(|(line, _)| *line);
++            last_line = first_line;
++        } else {
++            for (i, mapping) in state.layout.line_to_row.iter().enumerate() {
++                if *mapping == Some(state.global.selected_pane_row) {
++                    if first_line.is_none() {
++                        first_line = Some(i);
++                    }
++                    last_line = Some(i);
+                 }
+-                last_line = Some(i);
+             }
+         }
+         if let (Some(first), Some(last)) = (first_line, last_line) {
+@@ -515,10 +526,12 @@ pub fn draw_agents(frame: &mut Frame, state: &mut AppState, area: Rect) {
+     let row_collector::CollectedRows {
+         lines,
+         line_to_row,
++        group_headers,
+         pending_spawn,
+         pending_remove,
+     } = row_collector::collect(state, layout.list_area.width);
+     state.layout.line_to_row = line_to_row;
++    state.layout.group_header_lines = group_headers;
+     let scroll_offset = compute_scroll_offset(state, lines.len(), layout.list_area);
+     click_targets::materialize(
+         state,
+diff --git i/src/ui/panes/row_collector.rs w/src/ui/panes/row_collector.rs
+index 03e366b..5864f40 100644
+--- i/src/ui/panes/row_collector.rs
++++ w/src/ui/panes/row_collector.rs
+@@ -12,6 +12,7 @@ use crate::ui::text::display_width;
+ pub(super) struct CollectedRows {
+     pub lines: Vec<Line<'static>>,
+     pub line_to_row: Vec<Option<usize>>,
++    pub group_headers: Vec<(usize, String)>,
+     pub pending_spawn: Vec<(usize, String, String)>,
+     pub pending_remove: Vec<(usize, u16, String)>,
+ }
+@@ -55,8 +56,20 @@ pub(super) fn collect(state: &AppState, width: u16) -> CollectedRows {
+         // Plain repo header at column 0, with a `[+]` spawn button
+         // right-aligned on the same row. Only rendered when the group
+         // has a resolved repo_root — panes outside a git repo get a
+-        // plain title.
++        // plain title. A disclosure triangle in front shows whether the
++        // group is folded; a folded group shows only this line, with the
++        // agent count after the name.
++        let collapsed = state.global.collapsed_groups.contains(&group.name);
++        let marker = if collapsed { "▶ " } else { "▼ " };
++        let header_selected = state.focus_state.sidebar_focused
++            && state.focus_state.focus == Focus::Panes
++            && state.focus_state.selected_header.as_deref() == Some(group.name.as_str());
+         let title = &group.name;
++        let count = if collapsed {
++            format!(" ({})", filtered_panes.len())
++        } else {
++            String::new()
++        };
+         let title_color = if group_has_focused_pane {
+             theme.accent
+         } else {
+@@ -69,7 +82,7 @@ pub(super) fn collect(state: &AppState, width: u16) -> CollectedRows {
+         let spans: Vec<Span<'static>> = if let Some(ref root) = repo_root
+             && state.worktree_spawn_enabled
+         {
+-            let title_w = display_width(title);
++            let title_w = display_width(marker) + display_width(title) + display_width(&count);
+             let pad_width = width
+                 .saturating_sub(title_w)
+                 .saturating_sub(SPAWN_BUTTON.len());
+@@ -82,23 +95,54 @@ pub(super) fn collect(state: &AppState, width: u16) -> CollectedRows {
+                 theme.text_active
+             };
+             vec![
++                Span::styled(marker, Style::default().fg(title_color)),
+                 Span::styled(title.clone(), Style::default().fg(title_color)),
++                Span::styled(count, Style::default().fg(theme.text_muted)),
+                 Span::raw(" ".repeat(pad_width)),
+                 Span::styled(SPAWN_BUTTON, Style::default().fg(button_color)),
+             ]
+         } else {
+-            vec![Span::styled(
+-                title.clone(),
+-                Style::default().fg(title_color),
+-            )]
++            vec![
++                Span::styled(marker, Style::default().fg(title_color)),
++                Span::styled(title.clone(), Style::default().fg(title_color)),
++                Span::styled(count, Style::default().fg(theme.text_muted)),
++            ]
++        };
++        // Keyboard cursor on the header: paint the full row like a selected
++        // agent row.
++        let spans = if header_selected {
++            let used: usize = spans.iter().map(|s| display_width(&s.content)).sum();
++            let mut painted: Vec<Span<'static>> = spans
++                .into_iter()
++                .map(|s| {
++                    let style = s.style.bg(theme.selection_bg);
++                    s.style(style)
++                })
++                .collect();
++            if used < width {
++                painted.push(Span::styled(
++                    " ".repeat(width - used),
++                    Style::default().bg(theme.selection_bg),
++                ));
++            }
++            painted
++        } else {
++            spans
+         };
++        collected
++            .group_headers
++            .push((collected.lines.len(), group.name.clone()));
+         collected.lines.push(Line::from(spans));
+         collected.line_to_row.push(None);
++        if collapsed {
++            continue;
++        }
+ 
+         let blank_git = crate::group::PaneGitInfo::default();
+         for (pane, git_info) in filtered_panes.iter() {
+             let is_selected = state.focus_state.sidebar_focused
+                 && state.focus_state.focus == Focus::Panes
++                && state.focus_state.selected_header.is_none()
+                 && row_index == state.global.selected_pane_row;
+ 
+             let is_active = state.focus_state.focused_pane_id.as_ref() == Some(&pane.pane_id);
+diff --git i/tests/bottom_tests.rs w/tests/bottom_tests.rs
+index 2703449..4e32536 100644
+--- i/tests/bottom_tests.rs
++++ w/tests/bottom_tests.rs
+@@ -116,7 +116,7 @@ fn snapshot_git_status_tab_ui() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ╭ Activity │ Git ──────────╮
+     │feature/sidebar       ↑2↓1│
+     │+42/-15            3 files│
+@@ -155,7 +155,7 @@ fn snapshot_git_clean_ui() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ╭ Activity │ Git ──────────╮
+     │    Working tree clean    │
+     ╰──────────────────────────╯
+@@ -191,7 +191,7 @@ fn snapshot_activity_tab_active_ui() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ╭ Activity │ Git ──────────╮
+     │10:32                 Edit│
+     │  src/main.rs             │
+@@ -230,7 +230,7 @@ fn activity_tab_leaves_one_blank_row_above_entries() {
+     insta::assert_snapshot!(render_to_string(&mut state, 28, 24), @r"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ╭ Activity │ Git ──────────╮
+     │10:32                 Edit│
+     │  src/main.rs             │
+@@ -356,7 +356,7 @@ fn snapshot_git_full_info_ui() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ╭ Activity │ Git ──────────╮
+     │main                      │
+     │+120/-30           3 files│
+@@ -530,7 +530,7 @@ fn snapshot_git_long_filename_truncated_ui() {
+     insta::assert_snapshot!(plain, @r"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ╭ Activity │ Git ──────────╮
+     │main                      │
+     │                   2 files│
+@@ -619,7 +619,7 @@ fn snapshot_git_more_than_5_files() {
+     insta::assert_snapshot!(plain, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude
+     ╭ Activity │ Git ──────────╮
+     │main                      │
+@@ -646,7 +646,7 @@ fn snapshot_git_more_than_5_files() {
+     insta::assert_snapshot!(scrolled, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude
+     ╭ Activity │ Git ──────────╮
+     │main                      │
+@@ -817,7 +817,7 @@ fn snapshot_subagents_tree_ui() {
+     insta::assert_snapshot!(output, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                                    — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude
+         ├ Explore #1
+         ├ Plan #2
+@@ -854,7 +854,7 @@ fn snapshot_subagent_long_name_truncated_ui() {
+     insta::assert_snapshot!(output, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude
+         ├ superpowers:code-revi…
+         └ claude-code-guide #2
+@@ -890,7 +890,7 @@ fn snapshot_activity_empty_centered_ui() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●0  ◎0  ◐0  ○1  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ○ claude
+         Waiting for prompt…
+     ╭ Activity │ Git ──────────╮
+@@ -921,7 +921,7 @@ fn snapshot_git_clean_centered_ui() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●0  ◎0  ◐0  ○1  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ○ claude
+         Waiting for prompt…
+     ╭ Activity │ Git ──────────╮
+@@ -961,7 +961,7 @@ fn snapshot_git_branch_loaded_no_changes_shows_inline_clean() {
+     insta::assert_snapshot!(plain, @r"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ╭ Activity │ Git ──────────╮
+     │main                      │
+     │──────────────────────────│
+@@ -996,7 +996,7 @@ fn snapshot_git_no_data_shows_centered_clean() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ╭ Activity │ Git ──────────╮
+     │    Working tree clean    │
+     ╰──────────────────────────╯
+@@ -1174,7 +1174,7 @@ fn snapshot_branch_truncated_ui() {
+     insta::assert_snapshot!(plain, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    dotfiles                   +
++    ▼ dotfiles                 +
+     ┃ ⠋ claude
+     ┃   feature/tmux-sidebar-da…
+     ╭ Activity │ Git ──────────╮
+@@ -1234,7 +1234,7 @@ fn snapshot_git_staged_unstaged_untracked_ui() {
+     insta::assert_snapshot!(output, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude
+     ╭ Activity │ Git ──────────╮
+     │main                    #5│
+@@ -1285,7 +1285,7 @@ fn snapshot_git_long_branch_with_pr_ui() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ╭ Activity │ Git ──────────╮
+     │feature/very-long-br… #123│
+     │+5/-2              1 files│
+@@ -1330,7 +1330,7 @@ fn snapshot_git_staged_only_ui() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ╭ Activity │ Git ──────────╮
+     │main                      │
+     │+20/-0             1 files│
+@@ -1375,7 +1375,7 @@ fn snapshot_git_many_files_more_indicator_ui() {
+     insta::assert_snapshot!(output, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude
+     ╭ Activity │ Git ──────────╮
+     │dev                       │
+@@ -1428,7 +1428,7 @@ fn snapshot_git_more_than_10_files_ui() {
+     insta::assert_snapshot!(output, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude
+     ╭ Activity │ Git ──────────╮
+     │dev                       │
+@@ -1495,10 +1495,10 @@ fn snapshot_focused_group_active_border_styled() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 30), @"
+      ≡[fg:111]2[fg:255]  ●[fg:245]1[fg:255]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]1[fg:255]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                        —[fg:252] ▾[fg:252]
+-    d[fg:153]o[fg:153]t[fg:153]f[fg:153]i[fg:153]l[fg:153]e[fg:153]s[fg:153]
++    ▼[fg:153] [fg:153]d[fg:153]o[fg:153]t[fg:153]f[fg:153]i[fg:153]l[fg:153]e[fg:153]s[fg:153]
+     ┃[fg:153,bg:239] [bg:239]⠋[fg:114,bg:239] [fg:174,bg:239]c[fg:174,bg:239]l[fg:174,bg:239]a[fg:174,bg:239]u[fg:174,bg:239]d[fg:174,bg:239]e[fg:174,bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239]
+ 
+-    m[fg:255]y[fg:255]-[fg:255]a[fg:255]p[fg:255]p[fg:255]
++    ▼[fg:255] [fg:255]m[fg:255]y[fg:255]-[fg:255]a[fg:255]p[fg:255]p[fg:255]
+       ○[fg:110] [fg:141]c[fg:141]o[fg:141]d[fg:141]e[fg:141]x[fg:141]
+        [fg:244] [fg:244]W[fg:244]a[fg:244]i[fg:244]t[fg:244]i[fg:244]n[fg:244]g[fg:244] [fg:244]f[fg:244]o[fg:244]r[fg:244] [fg:244]p[fg:244]r[fg:244]o[fg:244]m[fg:244]p[fg:244]t[fg:244]…[fg:244]
+ 
+@@ -1547,7 +1547,7 @@ fn test_pet_enabled_preserves_bottom_panel_border() {
+     insta::assert_snapshot!(render_to_string(&mut state, 40, 30), @r"
+      ≡1  ●0  ◎0  ◐0  ○1  ✕0
+     ⓘ                                    — ▾
+-    project
++    ▼ project
+     ┃ ○ claude
+         Waiting for prompt…
+       ▄ ▄
+diff --git i/tests/color_tests.rs w/tests/color_tests.rs
+index 7a00429..771f2be 100644
+--- i/tests/color_tests.rs
++++ w/tests/color_tests.rs
+@@ -142,7 +142,7 @@ fn test_permission_mode_bypass_all_renders_danger_color() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 26), @"
+      ≡[fg:111]1[fg:255]  ●[fg:245]1[fg:255]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]0[fg:245]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                        —[fg:252] ▾[fg:252]
+-    p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
++    ▼[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
+     ┃[fg:153] ⠋[fg:114] [fg:174]c[fg:174]l[fg:174]a[fg:174]u[fg:174]d[fg:174]e[fg:174] [fg:167]![fg:167]
+ 
+ 
+@@ -193,7 +193,7 @@ fn test_permission_mode_full_auto_renders_auto_color() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 26), @"
+      ≡[fg:111]1[fg:255]  ●[fg:245]1[fg:255]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]0[fg:245]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                        —[fg:252] ▾[fg:252]
+-    p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
++    ▼[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
+     ┃[fg:153] ⠋[fg:114] [fg:174]c[fg:174]l[fg:174]a[fg:174]u[fg:174]d[fg:174]e[fg:174] [fg:221]a[fg:221]u[fg:221]t[fg:221]o[fg:221]
+ 
+ 
+@@ -243,7 +243,7 @@ fn test_permission_mode_normal_no_badge() {
+     insta::assert_snapshot!(render_to_string(&mut state, 28, 25), @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -316,7 +316,7 @@ fn test_git_summary_modified_uses_badge_auto_color() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 25), @"
+      ≡[fg:111]1[fg:255]  ●[fg:245]1[fg:255]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]0[fg:245]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                        —[fg:252] ▾[fg:252]
+-    p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
++    ▼[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
+     ┃[fg:153] ⠋[fg:114] [fg:174]c[fg:174]l[fg:174]a[fg:174]u[fg:174]d[fg:174]e[fg:174]
+ 
+     ╭[fg:153] [fg:153]A[fg:252]c[fg:252]t[fg:252]i[fg:252]v[fg:252]i[fg:252]t[fg:252]y[fg:252] [fg:240]│[fg:240] [fg:240]G[fg:153]i[fg:153]t[fg:153] [fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]╮[fg:153]
+@@ -378,7 +378,7 @@ fn test_task_progress_line_uses_task_progress_color() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 40, 40), @"
+      ≡[fg:111]1[fg:255]  ●[fg:245]1[fg:255]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]0[fg:245]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                                    —[fg:252] ▾[fg:252]
+-    p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
++    ▼[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
+     ┃[fg:153] ⠋[fg:114] [fg:174]c[fg:174]l[fg:174]a[fg:174]u[fg:174]d[fg:174]e[fg:174]
+        [fg:223] [fg:223]✔[fg:223]◼[fg:223]◻[fg:223] [fg:223]1[fg:223]/[fg:223]3[fg:223]
+ 
+@@ -443,7 +443,7 @@ fn test_subagent_line_uses_subagent_color() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 40, 27), @"
+      ≡[fg:111]1[fg:255]  ●[fg:245]1[fg:255]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]0[fg:245]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                                    —[fg:252] ▾[fg:252]
+-    p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
++    ▼[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
+     ┃[fg:153] ⠋[fg:114] [fg:174]c[fg:174]l[fg:174]a[fg:174]u[fg:174]d[fg:174]e[fg:174]
+        [fg:252] [fg:252]└[fg:252] [fg:252]E[fg:73]x[fg:73]p[fg:73]l[fg:73]o[fg:73]r[fg:73]e[fg:73] [fg:73]#[fg:73]1[fg:73]
+ 
+@@ -498,7 +498,7 @@ fn test_response_arrow_uses_response_arrow_color() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 40, 27), @r"
+      ≡[fg:111]1[fg:255]  ●[fg:245]0[fg:245]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]1[fg:255]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                                    —[fg:252] ▾[fg:252]
+-    p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
++    ▼[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
+     ┃[fg:153] ○[fg:110] [fg:174]c[fg:174]l[fg:174]a[fg:174]u[fg:174]d[fg:174]e[fg:174]
+       ▷[fg:81,bold] [fg:81,bold]T[fg:255]a[fg:255]s[fg:255]k[fg:255] [fg:255]c[fg:255]o[fg:255]m[fg:255]p[fg:255]l[fg:255]e[fg:255]t[fg:255]e[fg:255]d[fg:255] [fg:255]s[fg:255]u[fg:255]c[fg:255]c[fg:255]e[fg:255]s[fg:255]s[fg:255]f[fg:255]u[fg:255]l[fg:255]l[fg:255]y[fg:255]
+ 
+@@ -557,7 +557,7 @@ fn test_pr_link_uses_pr_link_color() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 40), @"
+      ≡[fg:111]1[fg:255]  ●[fg:245]1[fg:255]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]0[fg:245]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                        —[fg:252] ▾[fg:252]
+-    p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
++    ▼[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
+     ┃[fg:153] ⠋[fg:114] [fg:174]c[fg:174]l[fg:174]a[fg:174]u[fg:174]d[fg:174]e[fg:174]
+ 
+ 
+@@ -625,7 +625,7 @@ fn test_diff_stat_added_uses_diff_added_color() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 40), @"
+      ≡[fg:111]1[fg:255]  ●[fg:245]1[fg:255]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]0[fg:245]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                        —[fg:252] ▾[fg:252]
+-    p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
++    ▼[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
+     ┃[fg:153] ⠋[fg:114] [fg:174]c[fg:174]l[fg:174]a[fg:174]u[fg:174]d[fg:174]e[fg:174]
+ 
+ 
+@@ -693,7 +693,7 @@ fn test_diff_stat_deleted_uses_diff_deleted_color() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 25), @"
+      ≡[fg:111]1[fg:255]  ●[fg:245]1[fg:255]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]0[fg:245]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                        —[fg:252] ▾[fg:252]
+-    p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
++    ▼[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
+     ┃[fg:153] ⠋[fg:114] [fg:174]c[fg:174]l[fg:174]a[fg:174]u[fg:174]d[fg:174]e[fg:174]
+ 
+     ╭[fg:153] [fg:153]A[fg:252]c[fg:252]t[fg:252]i[fg:252]v[fg:252]i[fg:252]t[fg:252]y[fg:252] [fg:240]│[fg:240] [fg:240]G[fg:153]i[fg:153]t[fg:153] [fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]╮[fg:153]
+@@ -752,7 +752,7 @@ fn test_file_change_stat_uses_file_change_color() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 25), @"
+      ≡[fg:111]1[fg:255]  ●[fg:245]1[fg:255]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]0[fg:245]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                        —[fg:252] ▾[fg:252]
+-    p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
++    ▼[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
+     ┃[fg:153] ⠋[fg:114] [fg:174]c[fg:174]l[fg:174]a[fg:174]u[fg:174]d[fg:174]e[fg:174]
+ 
+     ╭[fg:153] [fg:153]A[fg:252]c[fg:252]t[fg:252]i[fg:252]v[fg:252]i[fg:252]t[fg:252]y[fg:252] [fg:240]│[fg:240] [fg:240]G[fg:153]i[fg:153]t[fg:153] [fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]╮[fg:153]
+@@ -852,7 +852,7 @@ fn test_branch_color_in_agent_panel() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 40, 26), @"
+      ≡[fg:111]1[fg:255]  ●[fg:245]1[fg:255]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]0[fg:245]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                                    —[fg:252] ▾[fg:252]
+-    p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]                                +[fg:153]
++    ▼[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]                              +[fg:153]
+     ┃[fg:153] ⠋[fg:114] [fg:174]c[fg:174]l[fg:174]a[fg:174]u[fg:174]d[fg:174]e[fg:174]
+     ┃[fg:153]  [fg:109] [fg:109]f[fg:109]e[fg:109]a[fg:109]t[fg:109]u[fg:109]r[fg:109]e[fg:109]/[fg:109]c[fg:109]o[fg:109]o[fg:109]l[fg:109]-[fg:109]f[fg:109]e[fg:109]a[fg:109]t[fg:109]u[fg:109]r[fg:109]e[fg:109]
+     ");
+@@ -949,10 +949,10 @@ fn test_accent_vs_border_inactive_colors() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 30), @"
+      ≡[fg:111]2[fg:255]  ●[fg:245]1[fg:255]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]1[fg:255]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                        —[fg:252] ▾[fg:252]
+-    f[fg:153]o[fg:153]c[fg:153]u[fg:153]s[fg:153]e[fg:153]d[fg:153]-[fg:153]r[fg:153]e[fg:153]p[fg:153]o[fg:153]
++    ▼[fg:153] [fg:153]f[fg:153]o[fg:153]c[fg:153]u[fg:153]s[fg:153]e[fg:153]d[fg:153]-[fg:153]r[fg:153]e[fg:153]p[fg:153]o[fg:153]
+     ┃[fg:153,bg:239] [bg:239]⠋[fg:114,bg:239] [fg:174,bg:239]c[fg:174,bg:239]l[fg:174,bg:239]a[fg:174,bg:239]u[fg:174,bg:239]d[fg:174,bg:239]e[fg:174,bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239]
+ 
+-    u[fg:255]n[fg:255]f[fg:255]o[fg:255]c[fg:255]u[fg:255]s[fg:255]e[fg:255]d[fg:255]-[fg:255]r[fg:255]e[fg:255]p[fg:255]o[fg:255]
++    ▼[fg:255] [fg:255]u[fg:255]n[fg:255]f[fg:255]o[fg:255]c[fg:255]u[fg:255]s[fg:255]e[fg:255]d[fg:255]-[fg:255]r[fg:255]e[fg:255]p[fg:255]o[fg:255]
+       ○[fg:110] [fg:141]c[fg:141]o[fg:141]d[fg:141]e[fg:141]x[fg:141]
+        [fg:244] [fg:244]W[fg:244]a[fg:244]i[fg:244]t[fg:244]i[fg:244]n[fg:244]g[fg:244] [fg:244]f[fg:244]o[fg:244]r[fg:244] [fg:244]p[fg:244]r[fg:244]o[fg:244]m[fg:244]p[fg:244]t[fg:244]…[fg:244]
+ 
+@@ -1005,7 +1005,7 @@ fn test_running_status_color_in_output() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 25), @"
+      ≡[fg:111]1[fg:255]  ●[fg:245]1[fg:255]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]0[fg:245]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                        —[fg:252] ▾[fg:252]
+-    p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
++    ▼[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
+     ┃[fg:153] ⠋[fg:114] [fg:174]c[fg:174]l[fg:174]a[fg:174]u[fg:174]d[fg:174]e[fg:174]
+     ");
+ }
+@@ -1033,7 +1033,7 @@ fn test_waiting_status_color_in_output() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 25), @"
+      ≡[fg:111]1[fg:255]  ●[fg:245]0[fg:245]  ◎[fg:245]0[fg:245]  ◐[fg:245]1[fg:255]  ○[fg:245]0[fg:245]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                        —[fg:252] ▾[fg:252]
+-    p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
++    ▼[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
+     ▌[fg:221] ◐[fg:221] [fg:174]c[fg:174]l[fg:174]a[fg:174]u[fg:174]d[fg:174]e[fg:174]           W[fg:221]A[fg:221]I[fg:221]T[fg:221]I[fg:221]N[fg:221]G[fg:221]
+     ");
+ }
+@@ -1061,7 +1061,7 @@ fn test_error_status_color_in_output() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 25), @r"
+      ≡[fg:111]1[fg:255]  ●[fg:245]0[fg:245]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]0[fg:245]  ✕[fg:245]1[fg:255]
+     ⓘ[fg:221]                        —[fg:252] ▾[fg:252]
+-    p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
++    ▼[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
+     ┃[fg:153] ✕[fg:167] [fg:174]c[fg:174]l[fg:174]a[fg:174]u[fg:174]d[fg:174]e[fg:174]
+     ");
+ }
+@@ -1088,7 +1088,7 @@ fn test_idle_status_color_in_output() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 25), @r"
+      ≡[fg:111]1[fg:255]  ●[fg:245]0[fg:245]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]1[fg:255]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                        —[fg:252] ▾[fg:252]
+-    p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
++    ▼[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
+     ┃[fg:153] ○[fg:110] [fg:174]c[fg:174]l[fg:174]a[fg:174]u[fg:174]d[fg:174]e[fg:174]
+ 
+     ╭[fg:240] [fg:240]A[fg:153]c[fg:153]t[fg:153]i[fg:153]v[fg:153]i[fg:153]t[fg:153]y[fg:153] [fg:240]│[fg:240] [fg:240]G[fg:252]i[fg:252]t[fg:252] [fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]╮[fg:240]
+diff --git i/tests/panes_tests.rs w/tests/panes_tests.rs
+index b6aefa5..b831944 100644
+--- i/tests/panes_tests.rs
++++ w/tests/panes_tests.rs
+@@ -121,7 +121,7 @@ fn test_running_icon_blink_off() {
+     insta::assert_snapshot!(render_to_string(&mut state, 28, 25), @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -150,7 +150,7 @@ fn test_running_spinner_frame_advances() {
+     insta::assert_snapshot!(render_to_string(&mut state, 28, 25), @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠸ claude
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -178,7 +178,7 @@ fn test_waiting_icon() {
+     insta::assert_snapshot!(render_to_string(&mut state, 28, 25), @"
+      ≡1  ●0  ◎0  ◐1  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ▌ ◐ claude           WAITING
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -206,7 +206,7 @@ fn test_error_icon() {
+     insta::assert_snapshot!(render_to_string(&mut state, 28, 25), @r"
+      ≡1  ●0  ◎0  ◐0  ○0  ✕1
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ✕ claude
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -298,7 +298,7 @@ fn test_agents_auto_scroll_up_shows_group_header() {
+     insta::assert_snapshot!(render_to_string(&mut state, 28, 26), @r"
+      ≡8  ●0  ◎0  ◐0  ○8  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+       ○ claude
+         Waiting for prompt…
+     ╭ Activity │ Git ──────────╮
+@@ -337,11 +337,11 @@ fn repo_popup_renders_repo_names_when_open() {
+     insta::assert_snapshot!(render_to_string(&mut state, 40, 30), @r"
+      ≡2  ●0  ◎0  ◐0  ○2  ✕0
+     ⓘ                                    — ▾
+-    frontend                    ┌──────────┐
++    ▼ frontend                  ┌──────────┐
+     ┃ ○ claude                  │ All      │
+         Waiting for prompt…     │ frontend │
+                                 │ backend  │
+-    backend                     └──────────┘
++    ▼ backend                   └──────────┘
+     ┃ ○ claude
+         Waiting for prompt…
+     ╭ Activity │ Git ──────────────────────╮
+@@ -385,11 +385,11 @@ fn repo_popup_highlights_selected_entry_with_background() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 40, 30), @r"
+      ≡[fg:111]2[fg:255]  ●[fg:245]0[fg:245]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]2[fg:255]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                                    —[fg:255] ▾[fg:255]
+-    f[fg:153]r[fg:153]o[fg:153]n[fg:153]t[fg:153]e[fg:153]n[fg:153]d[fg:153]                    ┌[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]┐[fg:153]
++    ▼[fg:153] [fg:153]f[fg:153]r[fg:153]o[fg:153]n[fg:153]t[fg:153]e[fg:153]n[fg:153]d[fg:153]                  ┌[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]┐[fg:153]
+     ┃[fg:153] ○[fg:110] [fg:174]c[fg:174]l[fg:174]a[fg:174]u[fg:174]d[fg:174]e[fg:174]                  │[fg:153] [fg:255]A[fg:255]l[fg:255]l[fg:255] [fg:255] [fg:255] [fg:255] [fg:255] [fg:255] [fg:255]│[fg:153]
+        [fg:255] [fg:255]W[fg:255]a[fg:255]i[fg:255]t[fg:255]i[fg:255]n[fg:255]g[fg:255] [fg:255]f[fg:255]o[fg:255]r[fg:255] [fg:255]p[fg:255]r[fg:255]o[fg:255]m[fg:255]p[fg:255]t[fg:255]…[fg:255]     │[fg:153] [fg:252]f[fg:252]r[fg:252]o[fg:252]n[fg:252]t[fg:252]e[fg:252]n[fg:252]d[fg:252] [fg:252]│[fg:153]
+                                 │[fg:153] [fg:255,bg:239]b[fg:255,bg:239]a[fg:255,bg:239]c[fg:255,bg:239]k[fg:255,bg:239]e[fg:255,bg:239]n[fg:255,bg:239]d[fg:255,bg:239] [fg:255,bg:239] [fg:255,bg:239]│[fg:153]
+-    b[fg:153]a[fg:153]c[fg:153]k[fg:153]e[fg:153]n[fg:153]d[fg:153]                     └[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]┘[fg:153]
++    ▼[fg:153] [fg:153]b[fg:153]a[fg:153]c[fg:153]k[fg:153]e[fg:153]n[fg:153]d[fg:153]                   └[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]─[fg:153]┘[fg:153]
+     ┃[fg:153] ○[fg:110] [fg:174]c[fg:174]l[fg:174]a[fg:174]u[fg:174]d[fg:174]e[fg:174]
+        [fg:255] [fg:255]W[fg:255]a[fg:255]i[fg:255]t[fg:255]i[fg:255]n[fg:255]g[fg:255] [fg:255]f[fg:255]o[fg:255]r[fg:255] [fg:255]p[fg:255]r[fg:255]o[fg:255]m[fg:255]p[fg:255]t[fg:255]…[fg:255]
+ 
+@@ -462,7 +462,7 @@ fn spawn_button_and_branch_row_render_by_default() {
+     let mut state = git_state("feat/small-fixes");
+     let output = render_to_string(&mut state, 34, 4);
+     insta::assert_snapshot!(output, @"
+-    frontend                         +
++    ▼ frontend                       +
+     ┃ ○ frontend-ui
+     ┃   feat/small-fixes
+         Waiting for prompt…
+@@ -480,7 +480,7 @@ fn spawn_button_off_removes_the_button_and_its_click_target() {
+     state.worktree_spawn_enabled = false;
+     let output = render_to_string(&mut state, 34, 4);
+     insta::assert_snapshot!(output, @"
+-    frontend
++    ▼ frontend
+     ┃ ○ frontend-ui
+     ┃   feat/small-fixes
+         Waiting for prompt…
+@@ -497,7 +497,7 @@ fn branch_row_off_collapses_each_pane_to_a_single_line() {
+     state.branch_row_enabled = false;
+     let output = render_to_string(&mut state, 34, 4);
+     insta::assert_snapshot!(output, @"
+-    frontend                         +
++    ▼ frontend                       +
+     ┃ ○ frontend-ui
+         Waiting for prompt…
+     ");
+@@ -510,7 +510,7 @@ fn both_off_leaves_a_bare_repo_header_and_one_line_per_pane() {
+     state.branch_row_enabled = false;
+     let output = render_to_string(&mut state, 34, 4);
+     insta::assert_snapshot!(output, @"
+-    frontend
++    ▼ frontend
+     ┃ ○ frontend-ui
+         Waiting for prompt…
+     ");
+diff --git i/tests/state_tests.rs w/tests/state_tests.rs
+index dd71662..b780276 100644
+--- i/tests/state_tests.rs
++++ w/tests/state_tests.rs
+@@ -1161,3 +1161,289 @@ fn row_zero_click_hits_the_agent_list_when_header_disabled() {
+         "row 1 routing must not fire either"
+     );
+ }
++
++// ─── Collapsible repo groups (local patch) ──────────────────────────
++
++fn pane_with_id(id: &str) -> PaneInfo {
++    let mut pane = make_pane(AgentType::Claude, PaneStatus::Idle);
++    pane.pane_id = id.into();
++    pane
++}
++
++/// `devguard` (%1, %2) above `frontend` (%3), with the header and bottom
++/// panel hidden as in the dotfiles config, so screen row N is list line N.
++fn two_groups() -> AppState {
++    let mut state = make_state(vec![]);
++    state.header_enabled = false;
++    state.bottom_panel_height = 0;
++    state.repo_groups = vec![
++        make_repo_group("devguard", vec![pane_with_id("%1"), pane_with_id("%2")]),
++        make_repo_group("frontend", vec![pane_with_id("%3")]),
++    ];
++    state.rebuild_row_targets();
++    state
++}
++
++/// Header clicks are debounced; pretend the last one was long ago.
++fn allow_group_toggle(state: &mut AppState) {
++    state.timers.last_group_toggle =
++        std::time::Instant::now() - std::time::Duration::from_millis(200);
++}
++
++fn target_ids(state: &AppState) -> Vec<&str> {
++    state
++        .layout
++        .pane_row_targets
++        .iter()
++        .map(|t| t.pane_id.as_str())
++        .collect()
++}
++
++fn row_of(screen: &[String], needle: &str) -> u16 {
++    screen
++        .iter()
++        .position(|l| l.contains(needle))
++        .unwrap_or_else(|| panic!("{needle:?} not rendered:\n{}", screen.join("\n"))) as u16
++}
++
++#[test]
++fn clicking_a_repo_header_collapses_it_to_label_and_count() {
++    let mut state = two_groups();
++    let screen = render_rows(&mut state, 28, 20);
++    allow_group_toggle(&mut state);
++    state.handle_mouse_click(row_of(&screen, "devguard"), 0);
++
++    let screen = render_rows(&mut state, 28, 20);
++    let out = screen.join("\n");
++    assert!(
++        out.contains("▶ devguard (2)"),
++        "folded: ▶, name and count:\n{out}"
++    );
++    assert!(out.contains("▼ frontend"), "expanded: ▼ and name:\n{out}");
++    assert!(
++        !out.contains("frontend ("),
++        "expanded header has no count:\n{out}"
++    );
++    // devguard header, blank separator, frontend header, then %3's two lines.
++    assert_eq!(
++        state.layout.line_to_row,
++        vec![None, None, None, Some(0), Some(0)]
++    );
++    assert_eq!(target_ids(&state), vec!["%3"]);
++}
++
++#[test]
++fn clicking_a_collapsed_header_expands_it() {
++    let mut state = two_groups();
++    state.global.collapsed_groups.insert("devguard".into());
++    state.rebuild_row_targets();
++    let screen = render_rows(&mut state, 28, 20);
++    allow_group_toggle(&mut state);
++    state.handle_mouse_click(row_of(&screen, "devguard (2)"), 0);
++
++    let screen = render_rows(&mut state, 28, 20);
++    let out = screen.join("\n");
++    assert!(out.contains("▼ devguard"), "expanded again:\n{out}");
++    assert!(!out.contains("devguard ("), "expanded again:\n{out}");
++    assert_eq!(target_ids(&state), vec!["%1", "%2", "%3"]);
++}
++
++#[test]
++fn clicking_a_lower_header_collapses_that_group() {
++    let mut state = two_groups();
++    let screen = render_rows(&mut state, 28, 20);
++    allow_group_toggle(&mut state);
++    state.handle_mouse_click(row_of(&screen, "frontend"), 0);
++
++    assert!(state.global.collapsed_groups.contains("frontend"));
++    assert!(!state.global.collapsed_groups.contains("devguard"));
++    assert_eq!(target_ids(&state), vec!["%1", "%2"]);
++}
++
++#[test]
++fn rapid_repeat_header_clicks_toggle_once() {
++    // tmux can deliver a burst of phantom clicks during a resize; a burst
++    // must not fold and immediately unfold the group.
++    let mut state = two_groups();
++    let screen = render_rows(&mut state, 28, 20);
++    let row = row_of(&screen, "devguard");
++    allow_group_toggle(&mut state);
++    state.handle_mouse_click(row, 0);
++    state.handle_mouse_click(row, 0);
++
++    assert!(state.global.collapsed_groups.contains("devguard"));
++}
++
++#[test]
++fn collapsing_a_group_keeps_the_selection_on_the_same_agent() {
++    // frontend has three agents, so plain clamping after the fold would land
++    // on %5 rather than following %3.
++    let mut state = two_groups();
++    state.repo_groups[1] = make_repo_group(
++        "frontend",
++        vec![pane_with_id("%3"), pane_with_id("%4"), pane_with_id("%5")],
++    );
++    state.rebuild_row_targets();
++    state.global.selected_pane_row = 2; // %3, first agent in frontend
++    let screen = render_rows(&mut state, 28, 20);
++    allow_group_toggle(&mut state);
++    state.handle_mouse_click(row_of(&screen, "devguard"), 0);
++
++    let selected = &state.layout.pane_row_targets[state.global.selected_pane_row];
++    assert_eq!(selected.pane_id, "%3");
++}
++
++#[test]
++fn full_sync_reads_collapsed_groups_one_per_line() {
++    let mut g = make_global();
++    g.apply_all(&make_opts(&[(
++        tmux::SIDEBAR_COLLAPSED,
++        "devguard\n/home/me/some dir",
++    )]));
++    let expected: std::collections::BTreeSet<String> =
++        ["devguard".to_string(), "/home/me/some dir".to_string()].into();
++    assert_eq!(g.collapsed_groups, expected);
++}
++
++#[test]
++fn collapsed_groups_round_trip_through_the_tmux_value() {
++    let mut g = make_global();
++    g.collapsed_groups = ["devguard".to_string(), "a b".to_string()].into();
++    let mut other = make_global();
++    other.apply_all(&make_opts(&[(
++        tmux::SIDEBAR_COLLAPSED,
++        &g.collapsed_value(),
++    )]));
++    assert_eq!(other.collapsed_groups, g.collapsed_groups);
++}
++
++#[test]
++fn full_sync_picks_up_expand_from_another_instance() {
++    let mut g = make_global();
++    g.apply_all(&make_opts(&[(tmux::SIDEBAR_COLLAPSED, "devguard")]));
++    assert!(g.collapsed_groups.contains("devguard"));
++    g.apply_all(&make_opts(&[(tmux::SIDEBAR_COLLAPSED, "")]));
++    assert!(g.collapsed_groups.is_empty());
++}
++
++#[test]
++fn full_sync_does_not_revert_collapse_after_save_failure() {
++    let mut g = make_global();
++    g.apply_all(&make_opts(&[(tmux::SIDEBAR_COLLAPSED, "devguard")]));
++    // Local change whose save failed: tmux still holds the old value.
++    g.collapsed_groups.insert("frontend".into());
++    g.apply_all(&make_opts(&[(tmux::SIDEBAR_COLLAPSED, "devguard")]));
++    assert!(g.collapsed_groups.contains("frontend"));
++}
++
++// ─── Keyboard: j/k stop on group headers ────────────────────────────
++
++fn selected_header(state: &AppState) -> Option<&str> {
++    state.focus_state.selected_header.as_deref()
++}
++
++#[test]
++fn k_from_the_first_agent_selects_its_group_header() {
++    let mut state = two_groups();
++    state.global.selected_pane_row = 0;
++    assert!(state.move_selection(-1));
++    assert_eq!(selected_header(&state), Some("devguard"));
++}
++
++#[test]
++fn j_from_a_header_selects_the_groups_first_agent() {
++    let mut state = two_groups();
++    state.focus_state.selected_header = Some("devguard".into());
++    assert!(state.move_selection(1));
++    assert_eq!(selected_header(&state), None);
++    assert_eq!(state.global.selected_pane_row, 0);
++}
++
++#[test]
++fn j_from_a_groups_last_agent_stops_on_the_next_header() {
++    let mut state = two_groups();
++    state.global.selected_pane_row = 1; // %2, last in devguard
++    assert!(state.move_selection(1));
++    assert_eq!(selected_header(&state), Some("frontend"));
++}
++
++#[test]
++fn j_k_step_over_a_folded_groups_header() {
++    let mut state = two_groups();
++    state.global.collapsed_groups.insert("devguard".into());
++    state.rebuild_row_targets();
++    state.global.selected_pane_row = 0; // %3, the only visible agent
++    assert!(state.move_selection(-1));
++    assert_eq!(selected_header(&state), Some("frontend"));
++    assert!(state.move_selection(-1));
++    assert_eq!(selected_header(&state), Some("devguard"));
++    assert!(!state.move_selection(-1), "nothing above the first header");
++    assert!(state.move_selection(1));
++    assert_eq!(selected_header(&state), Some("frontend"));
++}
++
++#[test]
++fn enter_on_a_selected_header_folds_and_unfolds_it() {
++    let mut state = two_groups();
++    state.focus_state.selected_header = Some("devguard".into());
++    state.activate_selection();
++    assert!(state.global.collapsed_groups.contains("devguard"));
++    assert_eq!(
++        selected_header(&state),
++        Some("devguard"),
++        "stays on the header"
++    );
++    state.activate_selection();
++    assert!(!state.global.collapsed_groups.contains("devguard"));
++}
++
++#[test]
++fn spawn_and_remove_do_nothing_on_a_header() {
++    let mut state = two_groups();
++    state.focus_state.selected_header = Some("devguard".into());
++    state.open_spawn_input_from_selection();
++    state.open_remove_confirm();
++    assert!(!state.is_spawn_input_open());
++    assert!(!state.is_remove_confirm_open());
++    assert!(state.flash.is_none(), "silently, not with an error flash");
++}
++
++#[test]
++fn a_selected_header_is_highlighted_instead_of_an_agent() {
++    let mut state = two_groups();
++    state.global.selected_pane_row = 0;
++    state.focus_state.selected_header = Some("devguard".into());
++    let screen = render_rows(&mut state, 28, 20);
++    let header = row_of(&screen, "devguard");
++    let backend = ratatui::backend::TestBackend::new(28, 20);
++    let mut terminal = ratatui::Terminal::new(backend).unwrap();
++    terminal
++        .draw(|frame| tmux_agent_sidebar::ui::draw(frame, &mut state))
++        .unwrap();
++    let buf = terminal.backend().buffer();
++    let bg = state.theme.selection_bg;
++    assert_eq!(buf[(0, header)].bg, bg, "header row painted");
++    assert_eq!(buf[(27, header)].bg, bg, "across the full width");
++    assert_ne!(buf[(2, header + 1)].bg, bg, "first agent not painted");
++}
++
++#[test]
++fn clicking_an_agent_row_leaves_the_header() {
++    let mut state = two_groups();
++    state.focus_state.selected_header = Some("devguard".into());
++    let screen = render_rows(&mut state, 28, 20);
++    state.handle_mouse_click(row_of(&screen, "devguard") + 1, 5);
++    assert_eq!(selected_header(&state), None);
++    assert_eq!(state.global.selected_pane_row, 0);
++}
++
++#[test]
++fn j_reaches_headers_when_every_group_is_folded() {
++    let mut state = two_groups();
++    state.global.collapsed_groups = ["devguard".to_string(), "frontend".to_string()].into();
++    state.rebuild_row_targets();
++    assert!(state.move_selection(1));
++    assert_eq!(selected_header(&state), Some("devguard"));
++    assert!(state.move_selection(1));
++    assert_eq!(selected_header(&state), Some("frontend"));
++}
+diff --git i/tests/styled_tests.rs w/tests/styled_tests.rs
+index ce5cdcb..3d06e84 100644
+--- i/tests/styled_tests.rs
++++ w/tests/styled_tests.rs
+@@ -32,7 +32,7 @@ fn snapshot_selected_focused_styled() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 10), @r"
+      ≡[fg:111]1[fg:255]  ●[fg:245]0[fg:245]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]1[fg:255]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                        —[fg:252] ▾[fg:252]
+-    p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
++    ▼[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
+     ┃[fg:153,bg:239] [bg:239]○[fg:110,bg:239] [fg:174,bg:239]c[fg:174,bg:239]l[fg:174,bg:239]a[fg:174,bg:239]u[fg:174,bg:239]d[fg:174,bg:239]e[fg:174,bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239] [bg:239]
+        [fg:255] [fg:255]W[fg:255]a[fg:255]i[fg:255]t[fg:255]i[fg:255]n[fg:255]g[fg:255] [fg:255]f[fg:255]o[fg:255]r[fg:255] [fg:255]p[fg:255]r[fg:255]o[fg:255]m[fg:255]p[fg:255]t[fg:255]…[fg:255]
+     ");
+@@ -325,7 +325,7 @@ fn no_selection_bg_when_not_selected() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 24), @r"
+      ≡[fg:111]1[fg:255]  ●[fg:245]1[fg:255]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]0[fg:245]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                        —[fg:252] ▾[fg:252]
+-    p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
++    ▼[fg:153] [fg:153]p[fg:153]r[fg:153]o[fg:153]j[fg:153]e[fg:153]c[fg:153]t[fg:153]
+ 
+     ╭[fg:240] [fg:240]A[fg:153]c[fg:153]t[fg:153]i[fg:153]v[fg:153]i[fg:153]t[fg:153]y[fg:153] [fg:240]│[fg:240] [fg:240]G[fg:252]i[fg:252]t[fg:252] [fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]─[fg:240]╮[fg:240]
+     │[fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240] [fg:240]│[fg:240]
+@@ -388,7 +388,7 @@ fn snapshot_custom_theme_colors() {
+     insta::assert_snapshot!(render_to_styled_string(&mut state, 28, 10), @r"
+      ≡[fg:111]1[fg:255]  ●[fg:245]0[fg:245]  ◎[fg:245]0[fg:245]  ◐[fg:245]0[fg:245]  ○[fg:245]1[fg:255]  ✕[fg:245]0[fg:245]
+     ⓘ[fg:221]                        —[fg:252] ▾[fg:252]
+-    p[fg:196]r[fg:196]o[fg:196]j[fg:196]e[fg:196]c[fg:196]t[fg:196]
++    ▼[fg:196] [fg:196]p[fg:196]r[fg:196]o[fg:196]j[fg:196]e[fg:196]c[fg:196]t[fg:196]
+     ┃[fg:196] ○[fg:46] [fg:226]c[fg:226]l[fg:226]a[fg:226]u[fg:226]d[fg:226]e[fg:226]
+        [fg:255] [fg:255]W[fg:255]a[fg:255]i[fg:255]t[fg:255]i[fg:255]n[fg:255]g[fg:255] [fg:255]f[fg:255]o[fg:255]r[fg:255] [fg:255]p[fg:255]r[fg:255]o[fg:255]m[fg:255]p[fg:255]t[fg:255]…[fg:255]
+     ");
+diff --git i/tests/test_helpers.rs w/tests/test_helpers.rs
+index 40d5434..0037524 100644
+--- i/tests/test_helpers.rs
++++ w/tests/test_helpers.rs
+@@ -85,6 +85,24 @@ pub fn buffer_to_styled_string(buf: &Buffer) -> String {
+     lines.join("\n")
+ }
+ 
++/// Rendered screen as plain text, one entry per terminal row with blank rows
++/// kept, so an index is the row a mouse click lands on.
++pub fn render_rows(state: &mut AppState, width: u16, height: u16) -> Vec<String> {
++    let backend = TestBackend::new(width, height);
++    let mut terminal = Terminal::new(backend).unwrap();
++    terminal.draw(|frame| ui::draw(frame, state)).unwrap();
++    let buf = terminal.backend().buffer();
++    (0..height)
++        .map(|y| {
++            (0..width)
++                .map(|x| buf[(x, y)].symbol())
++                .collect::<String>()
++                .trim_end()
++                .to_string()
++        })
++        .collect()
++}
++
+ pub fn render_to_string(state: &mut AppState, width: u16, height: u16) -> String {
+     let backend = TestBackend::new(width, height);
+     let mut terminal = Terminal::new(backend).unwrap();
+diff --git i/tests/ui_snapshot.rs w/tests/ui_snapshot.rs
+index 0362733..0a23b1c 100644
+--- i/tests/ui_snapshot.rs
++++ w/tests/ui_snapshot.rs
+@@ -128,7 +128,7 @@ fn snapshot_version_banner_does_not_duplicate_in_scroll_area() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●0  ◎0  ◐0  ○1  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ○ claude
+         Waiting for prompt…
+     ");
+@@ -156,7 +156,7 @@ fn snapshot_single_agent_running_with_elapsed() {
+     insta::assert_snapshot!(output, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    dotfiles
++    ▼ dotfiles
+     ┃ ⠋ claude              2m5s
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -187,7 +187,7 @@ fn snapshot_long_session_name_truncated_keeps_elapsed_visible() {
+     insta::assert_snapshot!(output, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    dotfiles
++    ▼ dotfiles
+     ┃ ⠋ this-is-a-ridiculo… 2m5s
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -216,7 +216,7 @@ fn running_spinner_different_frame() {
+     insta::assert_snapshot!(output, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -394,7 +394,7 @@ fn snapshot_two_windows_ui() {
+     insta::assert_snapshot!(output, @"
+      ≡2  ●1  ◎0  ◐0  ○1  ✕0
+     ⓘ                        — ▾
+-    project-a
++    ▼ project-a
+     ┃ ⠋ claude
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -443,7 +443,7 @@ fn snapshot_multi_session_ui() {
+     insta::assert_snapshot!(output, @"
+      ≡2  ●1  ◎0  ◐0  ○1  ✕0
+     ⓘ                        — ▾
+-    dotfiles
++    ▼ dotfiles
+     ┃ ⠋ claude
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -549,7 +549,7 @@ fn snapshot_activity_log_ui() {
+     insta::assert_snapshot!(output, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude
+     ╭ Activity │ Git ──────────╮
+     │10:32                 Edit│
+@@ -588,7 +588,7 @@ fn snapshot_activity_log_long_label_ui() {
+     insta::assert_snapshot!(output, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude
+     ╭ Activity │ Git ──────────╮
+     │10:32                 Read│
+@@ -654,7 +654,7 @@ fn snapshot_selected_unfocused_ui() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●0  ◎0  ◐0  ○1  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ○ claude
+         Waiting for prompt…
+     ╭ Activity │ Git ──────────╮
+@@ -947,7 +947,7 @@ fn snapshot_all_elements_combined_ui() {
+     insta::assert_snapshot!(output, @"
+      ≡1  ●0  ◎0  ◐1  ○0  ✕0
+     ⓘ                          — ▾
+-    project                      +
++    ▼ project                    +
+     ▌ ◐ claude auto        WAITING
+     ▌   main
+     ▌   ✔◼ 1/2
+@@ -974,7 +974,7 @@ fn snapshot_response_japanese_ui() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●0  ◎0  ◐0  ○1  ✕0
+     ⓘ                          — ▾
+-    project
++    ▼ project
+     ┃ ○ claude
+       ▷ 修 正 が 完 了 し ま し た 。 テ ス ト
+         も 全 て 通 っ て い ま す 。
+@@ -1009,12 +1009,12 @@ fn snapshot_three_groups_middle_focused_ui() {
+     insta::assert_snapshot!(output, @"
+      ≡3  ●1  ◎0  ◐0  ○2  ✕0
+     ⓘ                        — ▾
+-    repo-a
++    ▼ repo-a
+       ⠋ claude
+-    repo-b
++    ▼ repo-b
+     ┃ ○ codex
+         Waiting for prompt…
+-    repo-c
++    ▼ repo-c
+       ○ claude
+         Waiting for prompt…
+     ╭ Activity │ Git ──────────╮
+@@ -1036,7 +1036,7 @@ fn snapshot_bypass_all_badge_ui() {
+     insta::assert_snapshot!(output, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude !
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -1055,7 +1055,7 @@ fn snapshot_full_auto_badge_ui() {
+     insta::assert_snapshot!(output, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude auto
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -1074,7 +1074,7 @@ fn snapshot_plan_badge_ui() {
+     insta::assert_snapshot!(output, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude plan
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -1093,7 +1093,7 @@ fn snapshot_accept_edits_badge_ui() {
+     insta::assert_snapshot!(output, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude edit
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -1122,7 +1122,7 @@ fn snapshot_response_with_branch_ui() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●0  ◎0  ◐0  ○1  ✕0
+     ⓘ                              — ▾
+-    project                          +
++    ▼ project                        +
+     ┃ ○ claude
+     ┃   feature/ui-v2
+       ▷ Done. All tests are green.
+@@ -1298,7 +1298,7 @@ fn snapshot_activity_all_tool_types_ui() {
+     insta::assert_snapshot!(output, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude
+     ╭ Activity │ Git ──────────╮
+     │10:07                Agent│
+@@ -1337,7 +1337,7 @@ fn snapshot_focus_activity_log_ui() {
+     insta::assert_snapshot!(output, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude
+     ╭ Activity │ Git ──────────╮
+     │10:00                 Read│
+@@ -1412,7 +1412,7 @@ fn right_border_all_permission_modes_and_agents() {
+     === Claude / Default ===
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude          1h30m32s
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -1421,7 +1421,7 @@ fn right_border_all_permission_modes_and_agents() {
+     === Claude / Auto ===
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude auto     1h30m32s
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -1430,7 +1430,7 @@ fn right_border_all_permission_modes_and_agents() {
+     === Claude / DontAsk ===
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude dontAsk  1h30m32s
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -1439,7 +1439,7 @@ fn right_border_all_permission_modes_and_agents() {
+     === Claude / Plan ===
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude plan     1h30m32s
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -1448,7 +1448,7 @@ fn right_border_all_permission_modes_and_agents() {
+     === Claude / AcceptEdits ===
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude edit     1h30m32s
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -1457,7 +1457,7 @@ fn right_border_all_permission_modes_and_agents() {
+     === Claude / BypassPermissions ===
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude !        1h30m32s
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -1466,7 +1466,7 @@ fn right_border_all_permission_modes_and_agents() {
+     === Codex / Default ===
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ codex           1h30m32s
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -1475,7 +1475,7 @@ fn right_border_all_permission_modes_and_agents() {
+     === Codex / Auto ===
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ codex auto      1h30m32s
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -1484,7 +1484,7 @@ fn right_border_all_permission_modes_and_agents() {
+     === Codex / DontAsk ===
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ codex dontAsk   1h30m32s
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -1493,7 +1493,7 @@ fn right_border_all_permission_modes_and_agents() {
+     === Codex / Plan ===
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ codex plan      1h30m32s
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -1502,7 +1502,7 @@ fn right_border_all_permission_modes_and_agents() {
+     === Codex / AcceptEdits ===
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ codex edit      1h30m32s
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -1511,7 +1511,7 @@ fn right_border_all_permission_modes_and_agents() {
+     === Codex / BypassPermissions ===
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+-    project
++    ▼ project
+     ┃ ⠋ codex !         1h30m32s
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+@@ -1537,7 +1537,7 @@ fn snapshot_filter_bar_shows_counts() {
+     insta::assert_snapshot!(output, @"
+      ≡2  ●1  ◎0  ◐0  ○1  ✕0
+     ⓘ                          — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude
+     ╭ Activity │ Git ────────────╮
+     │       No activity yet      │
+@@ -1562,7 +1562,7 @@ fn snapshot_filter_running_hides_idle() {
+     insta::assert_snapshot!(output, @"
+      ≡2  ●1  ◎0  ◐0  ○1  ✕0
+     ⓘ                          — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude
+     ╭ Activity │ Git ────────────╮
+     │       No activity yet      │
+@@ -1615,7 +1615,7 @@ fn snapshot_filter_hides_empty_groups() {
+     insta::assert_snapshot!(output, @"
+      ≡2  ●1  ◎0  ◐0  ○1  ✕0
+     ⓘ                          — ▾
+-    repo-a
++    ▼ repo-a
+     ┃ ⠋ claude
+     ╭ Activity │ Git ────────────╮
+     │       No activity yet      │
+@@ -1640,7 +1640,7 @@ fn snapshot_filter_all_shows_everything() {
+     insta::assert_snapshot!(output, @"
+      ≡2  ●1  ◎0  ◐0  ○1  ✕0
+     ⓘ                          — ▾
+-    project
++    ▼ project
+     ┃ ⠋ claude
+       ○ codex
+         Waiting for prompt…
+@@ -1801,7 +1801,7 @@ fn snapshot_repo_header_shows_spawn_plus_button() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●0  ◎0  ◐0  ○1  ✕0
+     ⓘ                          — ▾
+-    proj                         +
++    ▼ proj                       +
+     ┃ ○ claude
+     ┃   main
+         Waiting for prompt…
+@@ -1820,7 +1820,7 @@ fn snapshot_spawn_modal_default_state() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●0  ◎0  ◐0  ○1  ✕0
+     ⓘ╭ Spawn worktree ──────────────╮▾
+-    p│                              │+
++    ▼│                              │+
+     ┃│ NAME                         │
+     ┃│ █                            │
+      │ AGENT                        │
+@@ -1879,7 +1879,7 @@ fn snapshot_spawn_modal_advance_fields_cycles_agent_and_mode() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●0  ◎0  ◐0  ○1  ✕0
+     ⓘ╭ Spawn worktree ──────────────╮▾
+-    p│                              │+
++    ▼│                              │+
+     ┃│ NAME                         │
+     ┃│ add login                    │
+      │ AGENT                        │
+@@ -1905,7 +1905,7 @@ fn snapshot_spawn_modal_tail_fits_long_task_name() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●0  ◎0  ◐0  ○1  ✕0
+     ⓘ╭ Spawn worktree ──────────────╮▾
+-    p│                              │+
++    ▼│                              │+
+     ┃│ NAME                         │
+     ┃│ …re-authentication-pipeline█ │
+      │ AGENT                        │
+@@ -1960,7 +1960,7 @@ fn snapshot_spawn_modal_compact_layout_in_short_agent_area() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●0  ◎0  ◐0  ○1  ✕0
+     ⓘ                                    — ▾
+-    proj╭ Spawn worktree ──────────────╮   +
++    ▼ pr╭ Spawn worktree ──────────────╮   +
+     ┃ ○ │ hi█                          │
+     ┃   │ claude                       │
+         │ default                      │
+@@ -1981,7 +1981,7 @@ fn snapshot_spawn_modal_compact_layout_shows_inline_error() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●0  ◎0  ◐0  ○1  ✕0
+     ⓘ   ╭ Spawn worktree ──────────────╮ — ▾
+-    proj│ █                            │   +
++    ▼ pr│ █                            │   +
+     ┃ ○ │ claude                       │
+     ┃   │ default                      │
+         │ name is empty                │
+@@ -2030,7 +2030,7 @@ fn snapshot_sidebar_spawned_pane_appends_trailing_remove_marker() {
+     insta::assert_snapshot!(output, @r"
+      ≡2  ●0  ◎0  ◐0  ○2  ✕0
+     ⓘ                          — ▾
+-    proj                         +
++    ▼ proj                       +
+     ┃ ○ claude
+     ┃   + main
+         Waiting for prompt…
+@@ -2170,7 +2170,7 @@ fn snapshot_sidebar_spawned_long_branch_truncates_and_keeps_x() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●0  ◎0  ◐0  ○1  ✕0
+     ⓘ                    — ▾
+-    proj                   +
++    ▼ proj                 +
+       ○ claude
+         + feature/really-l…×
+         Waiting for prompt…
+@@ -2213,7 +2213,7 @@ fn snapshot_sidebar_spawned_coexists_with_port_display() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●0  ◎0  ◐0  ○1  ✕0
+     ⓘ                          — ▾
+-    proj                         +
++    ▼ proj                       +
+       ○ claude
+         + feat/srv         :3000 ×
+         Waiting for prompt…
+@@ -2237,7 +2237,7 @@ fn snapshot_remove_confirm_modal_shows_three_options() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●0  ◎0  ◐0  ○1  ✕0
+     ⓘ                                              — ▾
+-    proj                                             +
++    ▼ proj                                           +
+     ┃ ○ claude
+     ┃   main   ╭ add-login ───────────────╮
+         Waiting│[y] remove worktree       │
+@@ -2263,7 +2263,7 @@ fn snapshot_spawn_modal_shows_inline_error_when_task_empty() {
+     insta::assert_snapshot!(output, @"
+      ╭ Spawn worktree ──────────────╮
+     ⓘ│                              │▾
+-    p│ NAME                         │+
++    ▼│ NAME                         │+
+     ┃│ █                            │
+     ┃│                              │
+      │ AGENT                        │
+@@ -2309,7 +2309,7 @@ fn snapshot_remove_confirm_modal_shows_inline_error() {
+     insta::assert_snapshot!(output, @r"
+      ≡1  ●0  ◎0  ◐0  ○1  ✕0
+     ⓘ                                              — ▾
+-    proj                                             +
++    ▼ proj                                           +
+     ┃ ○ claude ╭ add-login ───────────────╮
+     ┃   main   │[y] remove worktree       │
+         Waiting│[c] close window only     │
