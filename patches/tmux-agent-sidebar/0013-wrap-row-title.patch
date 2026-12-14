@@ -1,0 +1,715 @@
+diff --git a/src/ui/panes/row.rs b/src/ui/panes/row.rs
+index 9d6b9fd..43993b1 100644
+--- a/src/ui/panes/row.rs
++++ b/src/ui/panes/row.rs
+@@ -17,7 +17,9 @@ use branch::branch_ports_row;
+ use ctx::{RowCtx, SELECTION_MARKER, WAITING_MARKER};
+ #[cfg(test)]
+ use status::running_icon_for;
+-use status::status_row;
++use status::status_rows;
++
++pub(super) use status::status_line_count;
+ 
+ pub(super) use branch::sidebar_remove_marker_col;
+ 
+@@ -87,7 +89,7 @@ pub(super) fn render_pane_lines_with_ports(
+     };
+ 
+     let mut out: Vec<Line<'static>> = Vec::with_capacity(8);
+-    out.push(status_row(pane, &marker_ctx, icons, spinner_frame, now));
++    out.extend(status_rows(pane, &marker_ctx, icons, spinner_frame, now));
+     if let Some(line) = branch_ports_row(git_info, ports, pane.sidebar_spawned, &marker_ctx) {
+         out.push(line);
+     }
+@@ -247,51 +249,114 @@ mod tests {
+         );
+     }
+ 
+-    #[test]
+-    fn render_pane_lines_truncates_long_session_name_to_keep_elapsed_visible() {
+-        // Regression: a user-supplied `/rename` title can be arbitrarily
+-        // long and would push the elapsed counter off-screen if we did
+-        // not truncate it first. The width budget reserves room for the
+-        // status icon, the badge, and the elapsed label.
++    fn long_title_lines(p: &PaneInfo, width: usize, now: u64) -> Vec<String> {
+         let theme = ColorTheme::default();
+-        let mut p = pane(PermissionMode::Default, PaneStatus::Running, "");
+-        p.session_name = "this-is-a-ridiculously-long-session-name-that-will-not-fit".into();
+-        // started_at must be > 0 for elapsed_label to render.
+-        // started_at=1, now=66 → elapsed=65s → "1m5s".
+-        p.started_at = Some(1);
+-        let lines = render_pane_lines_with_ports(
+-            &p,
++        render_pane_lines_with_ports(
++            p,
+             &PaneGitInfo::default(),
+             None,
+             None,
+             false,
+             false,
+-            30,
++            width,
+             &StatusIcons::default(),
+             &theme,
+             0,
+-            66,
++            now,
++        )
++        .iter()
++        .map(line_text)
++        .collect()
++    }
++
++    #[test]
++    fn render_pane_lines_wraps_long_session_name_keeping_elapsed_on_first_line() {
++        // Claude Code names every session, so titles are routinely wider
++        // than the sidebar. They wrap instead of being cut to one line, and
++        // the elapsed counter stays right-aligned on the first.
++        let mut p = pane(PermissionMode::Default, PaneStatus::Running, "");
++        p.session_name = "Frontend worktrees setup and cleanup".into();
++        // started_at=1, now=66 → elapsed=65s → "1m5s".
++        p.started_at = Some(1);
++        let lines = long_title_lines(&p, 30, 66);
++
++        assert!(
++            lines[0].ends_with("1m5s"),
++            "elapsed must stay on the first line: {lines:?}"
+         );
++        assert!(lines[0].contains("Frontend worktrees"), "{lines:?}");
++        // marker(1) + space(1) + icon(1) + space(1): continuation lines hang
++        // under the first title character, not under the icon.
++        assert_eq!(lines[1].trim_end(), "    setup and cleanup", "{lines:?}");
++        assert!(
++            !lines.iter().any(|l| l.contains('\u{2026}')),
++            "a title that fits in the cap must not be truncated: {lines:?}"
++        );
++        for l in &lines {
++            assert!(display_width(l) <= 30, "line wider than the sidebar: {l}");
++        }
++    }
+ 
+-        let status = line_text(&lines[0]);
+-        // The elapsed counter must remain visible — that is the whole
+-        // point of capping the title width.
++    #[test]
++    fn render_pane_lines_caps_title_at_max_lines() {
++        // A pathological `/rename` still cannot push the list off-screen.
++        let mut p = pane(PermissionMode::Default, PaneStatus::Idle, "");
++        p.session_name = "word ".repeat(40);
++        let lines = long_title_lines(&p, 30, 0);
++        let title_lines: Vec<_> = lines
++            .iter()
++            .take_while(|l| !l.contains("Waiting for prompt"))
++            .collect();
++        assert_eq!(title_lines.len(), status::MAX_TITLE_LINES, "{lines:?}");
+         assert!(
+-            status.contains("1m5s"),
+-            "elapsed must stay visible when session name is long, got: {status}"
++            title_lines.last().unwrap().trim_end().ends_with('\u{2026}'),
++            "the capped title must end in an ellipsis: {lines:?}"
+         );
+-        // The full title must NOT fit; it should be replaced by a
+-        // truncated form ending in the standard ellipsis character.
++    }
++
++    #[test]
++    fn render_pane_lines_short_title_stays_one_line() {
++        let mut p = pane(PermissionMode::Auto, PaneStatus::Idle, "");
++        p.session_name = "Billing MR evals".into();
++        let lines = long_title_lines(&p, 30, 0);
++        assert!(lines[0].contains("Billing MR evals auto"), "{lines:?}");
++        assert!(lines[1].contains("Waiting for prompt"), "{lines:?}");
++    }
++
++    #[test]
++    fn render_pane_lines_badge_follows_last_title_line() {
++        let mut p = pane(PermissionMode::Auto, PaneStatus::Idle, "");
++        p.session_name = "Frontend worktrees setup and cleanup".into();
++        let lines = long_title_lines(&p, 30, 0);
+         assert!(
+-            !status.contains("not-fit"),
+-            "long session name must be truncated, got: {status}"
++            lines[1].trim_end().ends_with("cleanup auto"),
++            "badge belongs after the title's last word: {lines:?}"
+         );
+-        // Each rendered cell should fit inside the 30-column width.
+-        let visible_width = display_width(&status);
++    }
++
++    #[test]
++    fn render_pane_lines_badge_takes_own_line_when_it_does_not_fit() {
++        // inner 28 - icon 2 = 26 title columns; this title fills them
++        // exactly, so the badge moves down instead of cutting the title.
++        let mut p = pane(PermissionMode::BypassPermissions, PaneStatus::Idle, "");
++        p.session_name = "abcdefghijkl nopqrstuvwxyz".into();
++        let lines = long_title_lines(&p, 30, 0);
+         assert!(
+-            visible_width <= 30,
+-            "status row width {visible_width} must not exceed inner_width 30: {status}"
++            lines[0].trim_end().ends_with("abcdefghijkl nopqrstuvwxyz"),
++            "{lines:?}"
+         );
++        assert_eq!(lines[1].trim_end(), "    !", "{lines:?}");
++    }
++
++    #[test]
++    fn render_pane_lines_badge_survives_a_capped_title() {
++        let mut p = pane(PermissionMode::BypassPermissions, PaneStatus::Idle, "");
++        p.session_name = "word ".repeat(40);
++        let lines = long_title_lines(&p, 30, 0);
++        let last = lines[status::MAX_TITLE_LINES - 1].trim_end();
++        assert!(last.ends_with("\u{2026} !"), "{lines:?}");
++        assert!(display_width(last) <= 30, "{lines:?}");
++        assert!(lines[status::MAX_TITLE_LINES].contains("Waiting for prompt"));
+     }
+ 
+     #[test]
+@@ -1171,8 +1236,9 @@ mod tests {
+         let theme = ColorTheme::default();
+         let ctx = test_ctx(&theme, 40, false);
+         let pane = pane(PermissionMode::Default, PaneStatus::Running, "");
+-        let line = status_row(&pane, &ctx, &StatusIcons::default(), 0, 0);
+-        let text = line_text(&line);
++        let lines = status_rows(&pane, &ctx, &StatusIcons::default(), 0, 0);
++        assert_eq!(lines.len(), 1);
++        let text = line_text(&lines[0]);
+         // Default mode has an empty badge string — no extra badge token should appear.
+         assert!(
+             !text.contains(" auto") && !text.contains(" plan") && !text.contains(" !"),
+diff --git a/src/ui/panes/row/status.rs b/src/ui/panes/row/status.rs
+index da1e48b..bd28085 100644
+--- a/src/ui/panes/row/status.rs
++++ b/src/ui/panes/row/status.rs
+@@ -6,7 +6,7 @@ use ratatui::{
+ use super::ctx::RowCtx;
+ use crate::tmux::PaneStatus;
+ use crate::ui::icons::StatusIcons;
+-use crate::ui::text::{display_width, elapsed_label, truncate_to_width};
++use crate::ui::text::{display_width, elapsed_label, truncate_to_width, wrap_text_hanging};
+ 
+ /// Right-hand tag shown instead of the elapsed time when an agent is blocked
+ /// on the user.
+@@ -19,19 +19,42 @@ pub(super) fn needs_user(pane: &crate::tmux::PaneInfo) -> bool {
+     pane.attention || matches!(pane.status, PaneStatus::Waiting)
+ }
+ 
+-pub(super) fn status_row(
+-    pane: &crate::tmux::PaneInfo,
+-    ctx: &RowCtx,
+-    icons: &StatusIcons,
++/// Most lines a row title wraps onto before it ends in `…`, the same cap the
++/// prompt below it has. Claude Code names every session now, so titles are
++/// routinely longer than a sidebar is wide; a cap still stops a pathological
++/// `/rename` from pushing the rest of the list off-screen.
++pub(super) const MAX_TITLE_LINES: usize = 3;
++
++/// Everything the status rows draw, worked out once so the renderer and
++/// [`status_line_count`] can never disagree about how many lines it takes.
++struct StatusLayout<'a> {
++    icon: &'a str,
++    /// The title wrapped as a hanging indent under its own first column, so
++    /// the status icon stands alone. Never empty.
++    lines: Vec<String>,
++    /// Index of the line that carries the permission badge. Either the last
++    /// title line or, when the badge did not fit beside it, one past it: a
++    /// line of its own, holding only the badge.
++    badge_line: usize,
++    badge: &'a str,
++    elapsed: String,
++}
++
++impl StatusLayout<'_> {
++    fn line_count(&self) -> usize {
++        self.lines.len().max(self.badge_line + 1)
++    }
++}
++
++fn status_layout<'a>(
++    pane: &'a crate::tmux::PaneInfo,
++    inner_width: usize,
++    icons: &'a StatusIcons,
+     spinner_frame: usize,
+     now: u64,
+-) -> Line<'static> {
+-    use crate::tmux::PermissionMode;
+-    let theme = ctx.theme;
+-
++) -> StatusLayout<'a> {
+     let icon = running_icon_for(&pane.status, spinner_frame, icons);
+-    let icon_color = theme.status_color(&pane.status, pane.attention);
+-    let title_raw: &str = if pane.session_name.is_empty() {
++    let title: &str = if pane.session_name.is_empty() {
+         pane.agent.label()
+     } else {
+         &pane.session_name
+@@ -47,6 +70,74 @@ pub(super) fn status_row(
+         elapsed_label(pane.started_at, now)
+     };
+ 
++    // Only the first line shares its row with the elapsed label, so only it
++    // gives up that room; continuation lines run to the edge.
++    let indent = display_width(icon) + 1;
++    let elapsed_width = display_width(&elapsed);
++    let elapsed_gap = usize::from(elapsed_width > 0);
++    let first_w = inner_width.saturating_sub(indent + elapsed_gap + elapsed_width);
++    let rest_w = inner_width.saturating_sub(indent);
++    let budget = |line: usize| if line == 0 { first_w } else { rest_w };
++
++    let mut lines = wrap_text_hanging(title, first_w, rest_w, MAX_TITLE_LINES);
++    if lines.is_empty() {
++        lines.push(String::new());
++    }
++    let mut badge_line = lines.len() - 1;
++    let badge_width = display_width(badge);
++    if badge_width > 0 && display_width(&lines[badge_line]) + 1 + badge_width > budget(badge_line)
++    {
++        if lines.len() < MAX_TITLE_LINES {
++            // Room for one more line: the badge takes it rather than
++            // cutting into a title that otherwise fits.
++            badge_line += 1;
++        } else {
++            // The title is already at its cap and was cut or about to be:
++            // shorten its last line so the badge still shows. A badge such as
++            // `!` (bypass permissions) is the last thing to drop.
++            let last = &mut lines[badge_line];
++            let base = last.trim_end_matches('\u{2026}');
++            *last = truncate_to_width(
++                &format!("{base}\u{2026}"),
++                budget(badge_line).saturating_sub(1 + badge_width),
++            );
++        }
++    }
++
++    StatusLayout {
++        icon,
++        lines,
++        badge_line,
++        badge,
++        elapsed,
++    }
++}
++
++/// How many lines [`status_rows`] draws for this pane at this inner width.
++pub fn status_line_count(
++    pane: &crate::tmux::PaneInfo,
++    inner_width: usize,
++    icons: &StatusIcons,
++    spinner_frame: usize,
++    now: u64,
++) -> usize {
++    status_layout(pane, inner_width, icons, spinner_frame, now).line_count()
++}
++
++/// The status icon, the session title — wrapped onto as many as
++/// [`MAX_TITLE_LINES`] lines — the permission badge after the title, and the
++/// elapsed time (or `WAITING`) right-aligned on the first line.
++pub(super) fn status_rows(
++    pane: &crate::tmux::PaneInfo,
++    ctx: &RowCtx,
++    icons: &StatusIcons,
++    spinner_frame: usize,
++    now: u64,
++) -> Vec<Line<'static>> {
++    let theme = ctx.theme;
++    let layout = status_layout(pane, ctx.inner_width, icons, spinner_frame, now);
++
++    let icon_color = theme.status_color(&pane.status, pane.attention);
+     let title_fg = theme.agent_color(&pane.agent);
+     let elapsed_fg = if needs_user(pane) {
+         theme.status_waiting
+@@ -55,56 +146,74 @@ pub(super) fn status_row(
+     } else {
+         theme.text_muted
+     };
++    let badge_color = badge_color(&pane.permission_mode, theme);
++    let indent = " ".repeat(display_width(layout.icon) + 1);
+ 
+-    let badge_extra = if badge.is_empty() { 0 } else { 1 };
+-    let fixed_width = display_width(icon) + 1 + badge_extra + display_width(badge);
+-    // User-supplied session names (set via `/rename`) can be arbitrarily
+-    // long; cap the title to the space left after reserving room for the
+-    // icon, badge, and elapsed label so they stay visible instead of
+-    // being pushed off-screen.
+-    let elapsed_width = display_width(&elapsed);
+-    let elapsed_gap = usize::from(elapsed_width > 0);
+-    let title_budget = ctx
+-        .inner_width
+-        .saturating_sub(fixed_width + elapsed_gap + elapsed_width);
+-    let title = truncate_to_width(title_raw, title_budget);
+-
+-    let left_width = fixed_width + display_width(&title);
+-    let available_for_elapsed = ctx.inner_width.saturating_sub(left_width);
+-    let elapsed = truncate_to_width(&elapsed, available_for_elapsed);
+-    let elapsed_width = display_width(&elapsed);
++    let mut out = Vec::with_capacity(layout.line_count());
++    for i in 0..layout.line_count() {
++        let text = layout.lines.get(i).map(String::as_str).unwrap_or("");
++        let mut spans: Vec<Span<'static>> = Vec::with_capacity(3);
++        let mut width = 0;
++        if i == 0 {
++            spans.push(Span::styled(
++                layout.icon.to_string(),
++                ctx.apply_bg(Style::default().fg(icon_color)),
++            ));
++            spans.push(Span::styled(
++                format!(" {text}"),
++                ctx.apply_bg(Style::default().fg(title_fg)),
++            ));
++        } else {
++            spans.push(Span::styled(
++                format!("{indent}{text}"),
++                ctx.apply_bg(Style::default().fg(title_fg)),
++            ));
++        }
++        width += indent.len() + display_width(text);
++        if i == layout.badge_line && !layout.badge.is_empty() {
++            // On a line of its own the badge sits at the title's column.
++            let badge = if text.is_empty() && i > 0 {
++                layout.badge.to_string()
++            } else {
++                format!(" {}", layout.badge)
++            };
++            width += display_width(&badge);
++            spans.push(Span::styled(
++                badge,
++                ctx.apply_bg(Style::default().fg(badge_color)),
++            ));
++        }
+ 
+-    let mut left_spans: Vec<Span<'static>> = Vec::with_capacity(3);
+-    left_spans.push(Span::styled(
+-        icon.to_string(),
+-        ctx.apply_bg(Style::default().fg(icon_color)),
+-    ));
+-    left_spans.push(Span::styled(
+-        format!(" {}", title),
+-        ctx.apply_bg(Style::default().fg(title_fg)),
+-    ));
+-    if !badge.is_empty() {
+-        let badge_color = match pane.permission_mode {
+-            PermissionMode::BypassPermissions => theme.badge_danger,
+-            PermissionMode::Auto => theme.badge_auto,
+-            PermissionMode::DontAsk => theme.badge_auto,
+-            PermissionMode::Plan => theme.badge_plan,
+-            PermissionMode::AcceptEdits => theme.badge_auto,
+-            PermissionMode::Defer => theme.badge_auto,
+-            PermissionMode::Default => theme.text_muted,
+-        };
+-        left_spans.push(Span::styled(
+-            format!(" {}", badge),
+-            ctx.apply_bg(Style::default().fg(badge_color)),
+-        ));
++        if i == 0 {
++            let elapsed =
++                truncate_to_width(&layout.elapsed, ctx.inner_width.saturating_sub(width));
++            let elapsed_width = display_width(&elapsed);
++            let right = vec![Span::styled(
++                elapsed,
++                ctx.apply_bg(Style::default().fg(elapsed_fg)),
++            )];
++            out.push(ctx.row_line_split(spans, width, right, elapsed_width));
++        } else {
++            out.push(ctx.row_line(spans, width));
++        }
+     }
++    out
++}
+ 
+-    let right_spans = vec![Span::styled(
+-        elapsed,
+-        ctx.apply_bg(Style::default().fg(elapsed_fg)),
+-    )];
+-
+-    ctx.row_line_split(left_spans, left_width, right_spans, elapsed_width)
++fn badge_color(
++    mode: &crate::tmux::PermissionMode,
++    theme: &crate::ui::colors::ColorTheme,
++) -> ratatui::style::Color {
++    use crate::tmux::PermissionMode;
++    match mode {
++        PermissionMode::BypassPermissions => theme.badge_danger,
++        PermissionMode::Auto => theme.badge_auto,
++        PermissionMode::DontAsk => theme.badge_auto,
++        PermissionMode::Plan => theme.badge_plan,
++        PermissionMode::AcceptEdits => theme.badge_auto,
++        PermissionMode::Defer => theme.badge_auto,
++        PermissionMode::Default => theme.text_muted,
++    }
+ }
+ 
+ /// Icon for a pane row. A running agent animates through [`SPINNER_FRAMES`] at
+diff --git a/src/ui/panes/row_collector.rs b/src/ui/panes/row_collector.rs
+index 5864f40..098483c 100644
+--- a/src/ui/panes/row_collector.rs
++++ b/src/ui/panes/row_collector.rs
+@@ -182,22 +182,32 @@ pub(super) fn collect(state: &AppState, width: u16) -> CollectedRows {
+                 collected.line_to_row.push(Some(row_index));
+             }
+ 
+-            // The branch row is always `status_line_idx + 1` when
++            // The branch row comes straight after the status rows when
+             // `branch_ports_row` emits a line (which requires a
+-            // non-empty branch). Look up the exact column of the
+-            // trailing `×` from the row helper so the click target
+-            // lines up with the rendered glyph even when the branch
+-            // name truncates.
++            // non-empty branch); a long title wraps the status rows onto
++            // several lines, so count them rather than assuming one. Look up
++            // the exact column of the trailing `×` from the row helper so the
++            // click target lines up with the rendered glyph even when the
++            // branch name truncates.
++            let status_lines = row::status_line_count(
++                pane,
++                width.saturating_sub(2),
++                &state.icons,
++                state.spinner_frame,
++                state.now,
++            );
+             if state.branch_row_enabled
+                 && pane.sidebar_spawned
+                 && git_info.is_worktree
+-                && pane_line_count >= 2
++                && pane_line_count > status_lines
+                 && let Some(x) =
+                     row::sidebar_remove_marker_col(git_info, ports, true, width.saturating_sub(2))
+             {
+-                collected
+-                    .pending_remove
+-                    .push((status_line_idx + 1, x, pane.pane_id.clone()));
++                collected.pending_remove.push((
++                    status_line_idx + status_lines,
++                    x,
++                    pane.pane_id.clone(),
++                ));
+             }
+ 
+             row_index += 1;
+@@ -304,6 +314,52 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn collect_wrapped_title_maps_every_line_and_moves_remove_target() {
++        // A title that wraps onto several lines pushes the branch row down:
++        // every line still selects the agent, and the worktree `×` click
++        // target follows the branch row instead of landing on the title.
++        let mut state = AppState::new("%0".into());
++        let mut pane = make_pane("%1", PaneStatus::Idle);
++        pane.session_name = "Frontend worktrees setup and the cleanup of stale ones".into();
++        pane.sidebar_spawned = true;
++        let git_info = PaneGitInfo {
++            repo_root: Some("/tmp/repo".into()),
++            branch: Some("feat".into()),
++            is_worktree: true,
++            worktree_name: None,
++        };
++        state.repo_groups = vec![RepoGroup {
++            name: "repo".into(),
++            has_focus: false,
++            panes: vec![(pane, git_info)],
++        }];
++        let collected = collect(&state, 30);
++        let text = |i: usize| -> String {
++            collected.lines[i]
++                .spans
++                .iter()
++                .map(|s| s.content.as_ref())
++                .collect()
++        };
++
++        assert_eq!(collected.line_to_row[0], None, "header");
++        assert!(
++            collected.line_to_row[1..].iter().all(|r| *r == Some(0)),
++            "every line of the agent block selects it: {:?}",
++            collected.line_to_row
++        );
++        assert!(text(2).contains("cleanup"), "title wraps: {:?}", text(2));
++        assert_eq!(collected.pending_remove.len(), 1);
++        let remove_line = collected.pending_remove[0].0;
++        assert!(remove_line > 2, "remove target below the title lines");
++        assert!(
++            text(remove_line).contains("feat"),
++            "remove target must sit on the branch row, got {:?}",
++            text(remove_line)
++        );
++    }
++
+     #[test]
+     fn collect_pending_spawn_grows_with_repo_root_bearing_groups() {
+         let mut state = AppState::new("%0".into());
+diff --git a/src/ui/text.rs b/src/ui/text.rs
+index 77917d9..1186f34 100644
+--- a/src/ui/text.rs
++++ b/src/ui/text.rs
+@@ -98,15 +98,33 @@ pub fn truncate_to_width(text: &str, max_width: usize) -> String {
+ 
+ /// Wrap text by display width (not byte count)
+ pub fn wrap_text_char(text: &str, max_width: usize, max_lines: usize) -> Vec<String> {
+-    wrap_text_inner(text, max_width, max_lines, false)
++    wrap_text_inner(text, max_width, max_width, max_lines, false)
+ }
+ 
+ pub fn wrap_text(text: &str, max_width: usize, max_lines: usize) -> Vec<String> {
+-    wrap_text_inner(text, max_width, max_lines, true)
++    wrap_text_inner(text, max_width, max_width, max_lines, true)
+ }
+ 
+-fn wrap_text_inner(text: &str, max_width: usize, max_lines: usize, word_wrap: bool) -> Vec<String> {
+-    if max_width == 0 || max_lines == 0 {
++/// Word-wrap with a first line of a different width from the rest, for text
++/// that shares its first row with something else (a row title next to a
++/// right-aligned elapsed time).
++pub fn wrap_text_hanging(
++    text: &str,
++    first_width: usize,
++    rest_width: usize,
++    max_lines: usize,
++) -> Vec<String> {
++    wrap_text_inner(text, first_width, rest_width, max_lines, true)
++}
++
++fn wrap_text_inner(
++    text: &str,
++    first_width: usize,
++    rest_width: usize,
++    max_lines: usize,
++    word_wrap: bool,
++) -> Vec<String> {
++    if first_width == 0 || rest_width == 0 || max_lines == 0 {
+         return vec![];
+     }
+ 
+@@ -115,6 +133,11 @@ fn wrap_text_inner(text: &str, max_width: usize, max_lines: usize, word_wrap: bo
+     let mut pos = 0;
+ 
+     while pos < chars.len() && result.len() < max_lines {
++        let max_width = if result.is_empty() {
++            first_width
++        } else {
++            rest_width
++        };
+         // Collect chars that fit within max_width display columns
+         let mut chunk = String::new();
+         let mut chunk_width = 0;
+@@ -155,13 +178,29 @@ fn wrap_text_inner(text: &str, max_width: usize, max_lines: usize, word_wrap: bo
+             break;
+         }
+ 
+-        // Try to find word boundary (space) for nicer wrapping
+-        if word_wrap
+-            && let Some(space_pos) = chunk.rfind(' ')
+-            && space_pos > 0
+-        {
+-            let nice_chunk = chunk[..space_pos].to_string();
+-            let char_count = nice_chunk.chars().count();
++        // The chunk already ends on a word boundary: keep all of it rather
++        // than backing up to the previous space.
++        if word_wrap && chars[end] == ' ' {
++            result.push(chunk.trim_end().to_string());
++            pos = end;
++            while pos < chars.len() && chars[pos] == ' ' {
++                pos += 1;
++            }
++            continue;
++        }
++
++        // Try to find word boundary for nicer wrapping: the last space
++        // (dropped), or just after the last hyphen (kept), whichever keeps
++        // more of the line. Hyphens matter for slug-style session names
++        // (`release-02-migrations-pipelines`), which have no spaces at all.
++        let space_break = chunk.rfind(' ').filter(|&p| p > 0);
++        let hyphen_break = chunk
++            .rfind('-')
++            .map(|p| p + 1)
++            .filter(|&p| p > 1 && p < chunk.len());
++        if word_wrap && let Some(break_at) = space_break.max(hyphen_break) {
++            let nice_chunk = chunk[..break_at].trim_end().to_string();
++            let char_count = chunk[..break_at].chars().count();
+             result.push(nice_chunk);
+             pos += char_count;
+             while pos < chars.len() && chars[pos] == ' ' {
+@@ -289,6 +328,50 @@ mod tests {
+         assert!(lines.is_empty());
+     }
+ 
++    #[test]
++    fn wrap_text_keeps_word_that_ends_exactly_at_width() {
++        // "hello world" is exactly 11 wide and is followed by a space, so the
++        // break belongs after "world", not back at the previous space.
++        let lines = wrap_text("hello world foo", 11, 3);
++        assert_eq!(lines, vec!["hello world", "foo"]);
++    }
++
++    #[test]
++    fn wrap_text_breaks_after_hyphen_when_no_space() {
++        let lines = wrap_text("release-02-migrations-pipelines", 28, 3);
++        assert_eq!(lines, vec!["release-02-migrations-", "pipelines"]);
++    }
++
++    #[test]
++    fn wrap_text_prefers_the_later_of_space_and_hyphen() {
++        // "aaa bbb-" (8) beats "aaa" (3).
++        let lines = wrap_text("aaa bbb-cccc", 10, 3);
++        assert_eq!(lines, vec!["aaa bbb-", "cccc"]);
++    }
++
++    // ─── wrap_text_hanging ────────────────────────────────────────
++
++    #[test]
++    fn wrap_text_hanging_first_line_narrower() {
++        let lines = wrap_text_hanging("aaa bbb ccc ddd", 7, 11, 3);
++        assert_eq!(lines, vec!["aaa bbb", "ccc ddd"]);
++    }
++
++    #[test]
++    fn wrap_text_hanging_truncates_last_line() {
++        let lines = wrap_text_hanging("aaa bbb ccc ddd eee fff", 4, 8, 2);
++        assert_eq!(lines.len(), 2);
++        assert_eq!(lines[0], "aaa");
++        assert!(lines[1].ends_with('\u{2026}'), "got {lines:?}");
++        assert!(display_width(&lines[1]) <= 8);
++    }
++
++    #[test]
++    fn wrap_text_hanging_zero_width() {
++        assert!(wrap_text_hanging("hello", 0, 10, 3).is_empty());
++        assert!(wrap_text_hanging("hello", 10, 0, 3).is_empty());
++    }
++
+     // ─── wrap_text_char ───────────────────────────────────────────
+ 
+     #[test]
+diff --git a/tests/ui_snapshot.rs b/tests/ui_snapshot.rs
+index 0a23b1c..8d52686 100644
+--- a/tests/ui_snapshot.rs
++++ b/tests/ui_snapshot.rs
+@@ -165,9 +165,9 @@ fn snapshot_single_agent_running_with_elapsed() {
+ }
+ 
+ #[test]
+-fn snapshot_long_session_name_truncated_keeps_elapsed_visible() {
++fn snapshot_long_session_name_wraps_keeps_elapsed_visible() {
+     let mut pane = make_pane(AgentType::Claude, PaneStatus::Running);
+-    pane.session_name = "this-is-a-ridiculously-long-session-name-that-will-not-fit".into();
++    pane.session_name = "Frontend worktrees setup and the cleanup of stale ones".into();
+     pane.started_at = Some(FIXED_NOW - 125); // 2m5s ago
+ 
+     let mut state = make_state(vec![SessionInfo {
+@@ -183,12 +183,14 @@ fn snapshot_long_session_name_truncated_keeps_elapsed_visible() {
+     state.repo_groups = vec![make_repo_group("dotfiles", vec![pane])];
+     state.rebuild_row_targets();
+ 
+-    let output = render_to_string(&mut state, 28, 25);
++    let output = render_to_string(&mut state, 28, 27);
+     insta::assert_snapshot!(output, @"
+      ≡1  ●1  ◎0  ◐0  ○0  ✕0
+     ⓘ                        — ▾
+     ▼ dotfiles
+-    ┃ ⠋ this-is-a-ridiculo… 2m5s
++    ┃ ⠋ Frontend worktrees  2m5s
++    ┃   setup and the cleanup of
++    ┃   stale ones
+     ╭ Activity │ Git ──────────╮
+     │      No activity yet     │
+     ╰──────────────────────────╯

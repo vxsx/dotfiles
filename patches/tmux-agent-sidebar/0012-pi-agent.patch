@@ -1,0 +1,744 @@
+diff --git a/src/adapter/mod.rs b/src/adapter/mod.rs
+index c9ec138..45f5a5e 100644
+--- a/src/adapter/mod.rs
++++ b/src/adapter/mod.rs
+@@ -1,6 +1,7 @@
+ pub mod claude;
+ pub mod codex;
+ pub mod opencode;
++pub mod pi;
+ 
+ use crate::event::AgentEventKind;
+ 
+diff --git a/src/adapter/pi.rs b/src/adapter/pi.rs
+new file mode 100644
+index 0000000..71d7295
+--- /dev/null
++++ b/src/adapter/pi.rs
+@@ -0,0 +1,414 @@
++use serde_json::Value;
++
++use crate::event::{AgentEvent, EventAdapter};
++use crate::tmux::PI_AGENT;
++use crate::tool_name::CanonicalTool;
++
++use super::{json_str, json_value_or_null, optional_str};
++
++/// Adapter for the Pi coding agent. Pi has no hook config file; a Pi
++/// extension forwards its lifecycle events to `hook.sh pi <event>` with the
++/// payloads parsed here.
++pub struct PiAdapter;
++
++/// Pi's built-in tools are lowercase (`bash`, `read`, …); the activity log and
++/// its label table use the Claude-style names. Extension and MCP tools pass
++/// through untouched.
++fn normalize_tool_name(raw: &str) -> String {
++    let canonical = match raw {
++        "bash" => CanonicalTool::Bash,
++        "read" => CanonicalTool::Read,
++        "write" => CanonicalTool::Write,
++        "edit" => CanonicalTool::Edit,
++        "grep" => CanonicalTool::Grep,
++        "find" => CanonicalTool::Glob,
++        other => return other.to_string(),
++    };
++    canonical.as_str().to_string()
++}
++
++/// Pi's file tools take the target in `path`; the label extractor reads
++/// `file_path`. The key is added alongside the original. `grep` and `find`
++/// also have a `path`, but it names a directory to search, so it is left out.
++fn normalize_tool_input(tool_name: &str, input: Value) -> Value {
++    let Value::Object(mut map) = input else {
++        return input;
++    };
++    if matches!(tool_name, "Read" | "Write" | "Edit")
++        && !map.contains_key("file_path")
++        && let Some(path) = map.get("path").cloned()
++    {
++        map.insert("file_path".to_string(), path);
++    }
++    Value::Object(map)
++}
++
++/// Which "waiting" label fits a Pi dialog that interrupted a run. A confirm
++/// during a run is in practice a permission gate; text entry and pickers map
++/// to the matching Claude wait reasons so the row reads the same way.
++fn wait_reason_for_dialog(kind: &str) -> &'static str {
++    match kind {
++        "confirm" => "permission_prompt",
++        "input" | "editor" => "idle_prompt",
++        _ => "elicitation_dialog",
++    }
++}
++
++impl EventAdapter for PiAdapter {
++    fn parse(&self, event_name: &str, input: &Value) -> Option<AgentEvent> {
++        match event_name {
++            "session-start" => Some(AgentEvent::SessionStart {
++                agent: PI_AGENT.into(),
++                cwd: json_str(input, "cwd").into(),
++                permission_mode: String::new(),
++                // Only a resume earns the "session resumed" hint; `/new`,
++                // `/fork` and `/reload` start a clean row like a first launch.
++                source: match json_str(input, "reason") {
++                    "resume" => "resume",
++                    _ => "startup",
++                }
++                .into(),
++                worktree: None,
++                agent_id: None,
++                session_id: optional_str(input, "session_id"),
++            }),
++            "session-end" => Some(AgentEvent::SessionEnd {
++                end_reason: json_str(input, "reason").into(),
++            }),
++            "user-prompt-submit" => Some(AgentEvent::UserPromptSubmit {
++                agent: PI_AGENT.into(),
++                cwd: json_str(input, "cwd").into(),
++                permission_mode: String::new(),
++                prompt: json_str(input, "prompt").into(),
++                worktree: None,
++                agent_id: None,
++                session_id: optional_str(input, "session_id"),
++            }),
++            // Escape ends a run without a result. `Stop` would raise the
++            // "task completed" notification for something the user cancelled
++            // themselves, so an abort is reported as a plain return to idle:
++            // the same reset a session start performs, with no notification.
++            "stop" if input.get("aborted").and_then(Value::as_bool) == Some(true) => {
++                Some(AgentEvent::SessionStart {
++                    agent: PI_AGENT.into(),
++                    cwd: json_str(input, "cwd").into(),
++                    permission_mode: String::new(),
++                    source: "interrupt".into(),
++                    worktree: None,
++                    agent_id: None,
++                    session_id: optional_str(input, "session_id"),
++                })
++            }
++            "stop" => Some(AgentEvent::Stop {
++                agent: PI_AGENT.into(),
++                cwd: json_str(input, "cwd").into(),
++                permission_mode: String::new(),
++                last_message: json_str(input, "last_message").into(),
++                response: None,
++                worktree: None,
++                agent_id: None,
++                session_id: optional_str(input, "session_id"),
++            }),
++            "stop-failure" => Some(AgentEvent::StopFailure {
++                agent: PI_AGENT.into(),
++                cwd: json_str(input, "cwd").into(),
++                permission_mode: String::new(),
++                error: json_str(input, "error").into(),
++                worktree: None,
++                agent_id: None,
++                session_id: optional_str(input, "session_id"),
++            }),
++            "notification" => Some(AgentEvent::Notification {
++                agent: PI_AGENT.into(),
++                cwd: json_str(input, "cwd").into(),
++                permission_mode: String::new(),
++                wait_reason: wait_reason_for_dialog(json_str(input, "kind")).into(),
++                meta_only: false,
++                worktree: None,
++                agent_id: None,
++                session_id: optional_str(input, "session_id"),
++            }),
++            "activity-log" => {
++                let raw_name = json_str(input, "tool_name");
++                if raw_name.is_empty() {
++                    return None;
++                }
++                let tool_name = normalize_tool_name(raw_name);
++                let tool_input =
++                    normalize_tool_input(&tool_name, json_value_or_null(input, "tool_input"));
++                Some(AgentEvent::ActivityLog {
++                    tool_name,
++                    tool_input,
++                    tool_response: json_value_or_null(input, "tool_response"),
++                })
++            }
++            _ => None,
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use crate::event::{AgentEvent, resolve_adapter};
++    use serde_json::{Value, json};
++
++    fn parse(event_name: &str, input: Value) -> Option<AgentEvent> {
++        resolve_adapter("pi")
++            .expect("pi adapter should be registered")
++            .parse(event_name, &input)
++    }
++
++    #[test]
++    fn session_start_reports_a_fresh_session() {
++        let event = parse(
++            "session-start",
++            json!({"cwd": "/repo", "session_id": "ses-1", "reason": "startup"}),
++        );
++        assert_eq!(
++            event,
++            Some(AgentEvent::SessionStart {
++                agent: "pi".into(),
++                cwd: "/repo".into(),
++                permission_mode: "".into(),
++                source: "startup".into(),
++                worktree: None,
++                agent_id: None,
++                session_id: Some("ses-1".into()),
++            })
++        );
++    }
++
++    #[test]
++    fn session_start_marks_a_resumed_session() {
++        let event = parse("session-start", json!({"cwd": "/repo", "reason": "resume"}));
++        match event {
++            Some(AgentEvent::SessionStart { source, .. }) => assert_eq!(source, "resume"),
++            other => panic!("expected SessionStart, got {other:?}"),
++        }
++    }
++
++    #[test]
++    fn session_start_treats_new_fork_and_reload_as_fresh() {
++        // Only a resume should surface the "session resumed" hint; `/new`,
++        // `/fork` and `/reload` start from a clean row like a first launch.
++        for reason in ["new", "fork", "reload"] {
++            match parse("session-start", json!({"cwd": "/repo", "reason": reason})) {
++                Some(AgentEvent::SessionStart { source, .. }) => {
++                    assert_eq!(source, "startup", "reason {reason}")
++                }
++                other => panic!("expected SessionStart for {reason}, got {other:?}"),
++            }
++        }
++    }
++
++    #[test]
++    fn session_end() {
++        assert_eq!(
++            parse("session-end", json!({"reason": "quit"})),
++            Some(AgentEvent::SessionEnd {
++                end_reason: "quit".into()
++            })
++        );
++    }
++
++    #[test]
++    fn user_prompt_submit() {
++        let event = parse(
++            "user-prompt-submit",
++            json!({"cwd": "/repo", "session_id": "ses-1", "prompt": "fix the bug"}),
++        );
++        assert_eq!(
++            event,
++            Some(AgentEvent::UserPromptSubmit {
++                agent: "pi".into(),
++                cwd: "/repo".into(),
++                permission_mode: "".into(),
++                prompt: "fix the bug".into(),
++                worktree: None,
++                agent_id: None,
++                session_id: Some("ses-1".into()),
++            })
++        );
++    }
++
++    #[test]
++    fn stop_carries_the_final_reply() {
++        let event = parse(
++            "stop",
++            json!({"cwd": "/repo", "session_id": "ses-1", "last_message": "All done."}),
++        );
++        assert_eq!(
++            event,
++            Some(AgentEvent::Stop {
++                agent: "pi".into(),
++                cwd: "/repo".into(),
++                permission_mode: "".into(),
++                last_message: "All done.".into(),
++                response: None,
++                worktree: None,
++                agent_id: None,
++                session_id: Some("ses-1".into()),
++            })
++        );
++    }
++
++    #[test]
++    fn aborted_stop_resets_the_row_instead_of_reporting_completion() {
++        // Escape ends the run without a result. `Stop` would raise the
++        // "task completed" notification for something the user cancelled, so
++        // an abort is reported as a return to idle instead.
++        let event = parse(
++            "stop",
++            json!({"cwd": "/repo", "session_id": "ses-1", "aborted": true}),
++        );
++        assert_eq!(
++            event,
++            Some(AgentEvent::SessionStart {
++                agent: "pi".into(),
++                cwd: "/repo".into(),
++                permission_mode: "".into(),
++                source: "interrupt".into(),
++                worktree: None,
++                agent_id: None,
++                session_id: Some("ses-1".into()),
++            })
++        );
++    }
++
++    #[test]
++    fn stop_failure() {
++        let event = parse(
++            "stop-failure",
++            json!({"cwd": "/repo", "session_id": "ses-1", "error": "boom"}),
++        );
++        assert_eq!(
++            event,
++            Some(AgentEvent::StopFailure {
++                agent: "pi".into(),
++                cwd: "/repo".into(),
++                permission_mode: "".into(),
++                error: "boom".into(),
++                worktree: None,
++                agent_id: None,
++                session_id: Some("ses-1".into()),
++            })
++        );
++    }
++
++    fn wait_reason_for(kind: &str) -> String {
++        match parse("notification", json!({"cwd": "/repo", "kind": kind})) {
++            Some(AgentEvent::Notification {
++                agent,
++                wait_reason,
++                meta_only,
++                ..
++            }) => {
++                assert_eq!(agent, "pi");
++                assert!(!meta_only, "a pi dialog must flag the pane as waiting");
++                wait_reason
++            }
++            other => panic!("expected Notification for {kind}, got {other:?}"),
++        }
++    }
++
++    #[test]
++    fn notification_maps_a_confirm_dialog_to_a_permission_prompt() {
++        assert_eq!(wait_reason_for("confirm"), "permission_prompt");
++    }
++
++    #[test]
++    fn notification_maps_text_entry_dialogs_to_waiting_for_input() {
++        assert_eq!(wait_reason_for("input"), "idle_prompt");
++        assert_eq!(wait_reason_for("editor"), "idle_prompt");
++    }
++
++    #[test]
++    fn notification_maps_pickers_and_unknown_dialogs_to_waiting_for_selection() {
++        assert_eq!(wait_reason_for("select"), "elicitation_dialog");
++        assert_eq!(wait_reason_for("custom"), "elicitation_dialog");
++        assert_eq!(wait_reason_for(""), "elicitation_dialog");
++    }
++
++    fn activity(tool_name: &str, tool_input: Value) -> (String, Value) {
++        match parse(
++            "activity-log",
++            json!({"tool_name": tool_name, "tool_input": tool_input}),
++        ) {
++            Some(AgentEvent::ActivityLog {
++                tool_name,
++                tool_input,
++                ..
++            }) => (tool_name, tool_input),
++            other => panic!("expected ActivityLog for {tool_name}, got {other:?}"),
++        }
++    }
++
++    #[test]
++    fn activity_log_normalises_builtin_tool_names() {
++        for (pi_name, canonical) in [
++            ("bash", "Bash"),
++            ("read", "Read"),
++            ("write", "Write"),
++            ("edit", "Edit"),
++            ("grep", "Grep"),
++            ("find", "Glob"),
++        ] {
++            assert_eq!(activity(pi_name, json!({})).0, canonical, "{pi_name}");
++        }
++    }
++
++    #[test]
++    fn activity_log_exposes_path_as_file_path_for_file_tools() {
++        for pi_name in ["read", "write", "edit"] {
++            let (_, input) = activity(pi_name, json!({"path": "/repo/src/main.rs"}));
++            assert_eq!(input["file_path"], "/repo/src/main.rs", "{pi_name}");
++            assert_eq!(input["path"], "/repo/src/main.rs", "{pi_name}");
++        }
++    }
++
++    #[test]
++    fn activity_log_leaves_search_paths_alone() {
++        // `grep` and `find` take a directory in `path`; their label comes from
++        // `pattern`, so the directory must not be mistaken for a file.
++        let (name, input) = activity("grep", json!({"pattern": "TODO", "path": "src"}));
++        assert_eq!(name, "Grep");
++        assert_eq!(input["pattern"], "TODO");
++        assert!(input.get("file_path").is_none());
++    }
++
++    #[test]
++    fn activity_log_passes_unknown_tools_through() {
++        let (name, input) = activity("my_extension_tool", json!({"foo": "bar"}));
++        assert_eq!(name, "my_extension_tool");
++        assert_eq!(input["foo"], "bar");
++    }
++
++    #[test]
++    fn activity_log_keeps_the_tool_response() {
++        let event = parse(
++            "activity-log",
++            json!({
++                "tool_name": "bash",
++                "tool_input": {"command": "ls"},
++                "tool_response": {"is_error": false}
++            }),
++        );
++        match event {
++            Some(AgentEvent::ActivityLog { tool_response, .. }) => {
++                assert_eq!(tool_response["is_error"], false)
++            }
++            other => panic!("expected ActivityLog, got {other:?}"),
++        }
++    }
++
++    #[test]
++    fn activity_log_without_a_tool_name_is_ignored() {
++        assert_eq!(parse("activity-log", json!({"tool_input": {}})), None);
++    }
++
++    #[test]
++    fn unknown_events_are_ignored() {
++        assert_eq!(parse("subagent-start", json!({})), None);
++        assert_eq!(parse("", json!({})), None);
++    }
++}
+diff --git a/src/event/adapter.rs b/src/event/adapter.rs
+index 6c06f25..dff9dc0 100644
+--- a/src/event/adapter.rs
++++ b/src/event/adapter.rs
+@@ -2,7 +2,7 @@ use serde_json::Value;
+ 
+ use super::AgentEvent;
+ use crate::adapter;
+-use crate::tmux::{CLAUDE_AGENT, CODEX_AGENT, OPENCODE_AGENT};
++use crate::tmux::{CLAUDE_AGENT, CODEX_AGENT, OPENCODE_AGENT, PI_AGENT};
+ 
+ /// Adapter that converts external agent events into internal `AgentEvent`.
+ pub trait EventAdapter {
+@@ -14,6 +14,7 @@ pub fn resolve_adapter(agent_name: &str) -> Option<Box<dyn EventAdapter>> {
+         CLAUDE_AGENT => Some(Box::new(adapter::claude::ClaudeAdapter)),
+         CODEX_AGENT => Some(Box::new(adapter::codex::CodexAdapter)),
+         OPENCODE_AGENT => Some(Box::new(adapter::opencode::OpenCodeAdapter)),
++        PI_AGENT => Some(Box::new(adapter::pi::PiAdapter)),
+         _ => None,
+     }
+ }
+diff --git a/src/tmux.rs b/src/tmux.rs
+index 7a31f08..102d54e 100644
+--- a/src/tmux.rs
++++ b/src/tmux.rs
+@@ -17,19 +17,20 @@ pub use options::{
+     PANE_WORKTREE_NAME, SIDEBAR_AUTO_CREATE, SIDEBAR_BOTTOM_HEIGHT, SIDEBAR_BRANCH_ROW,
+     SIDEBAR_COLLAPSED, SIDEBAR_COLOR_ACCENT, SIDEBAR_COLOR_ACTIVITY_TIMESTAMP,
+     SIDEBAR_COLOR_AGENT_CLAUDE, SIDEBAR_COLOR_AGENT_CODEX, SIDEBAR_COLOR_AGENT_OPENCODE,
+-    SIDEBAR_COLOR_ALL, SIDEBAR_COLOR_BORDER, SIDEBAR_COLOR_BRANCH, SIDEBAR_COLOR_COMMIT_HASH,
+-    SIDEBAR_COLOR_DIFF_ADDED, SIDEBAR_COLOR_DIFF_DELETED, SIDEBAR_COLOR_ERROR,
+-    SIDEBAR_COLOR_FILE_CHANGE, SIDEBAR_COLOR_FILTER_INACTIVE, SIDEBAR_COLOR_IDLE,
+-    SIDEBAR_COLOR_PET_BODY, SIDEBAR_COLOR_PET_EYE, SIDEBAR_COLOR_PORT, SIDEBAR_COLOR_PR_LINK,
+-    SIDEBAR_COLOR_RESPONSE_ARROW, SIDEBAR_COLOR_RUNNING, SIDEBAR_COLOR_SECTION_TITLE,
+-    SIDEBAR_COLOR_SELECTION, SIDEBAR_COLOR_SESSION, SIDEBAR_COLOR_SUBAGENT,
+-    SIDEBAR_COLOR_TASK_PROGRESS, SIDEBAR_COLOR_TEXT_ACTIVE, SIDEBAR_COLOR_TEXT_INACTIVE,
+-    SIDEBAR_COLOR_TEXT_MUTED, SIDEBAR_COLOR_WAIT_REASON, SIDEBAR_COLOR_WAITING, SIDEBAR_CURSOR,
+-    SIDEBAR_ENABLED, SIDEBAR_FILTER, SIDEBAR_HEADER, SIDEBAR_ICON_ALL, SIDEBAR_ICON_BACKGROUND,
+-    SIDEBAR_ICON_ERROR, SIDEBAR_ICON_IDLE, SIDEBAR_ICON_RUNNING, SIDEBAR_ICON_UNKNOWN,
+-    SIDEBAR_ICON_WAITING, SIDEBAR_NOTIFICATION_ACTIVATE, SIDEBAR_NOTIFICATION_IGNORE_DND,
+-    SIDEBAR_NOTIFICATION_SOUND, SIDEBAR_NOTIFICATIONS, SIDEBAR_NOTIFICATIONS_EVENTS, SIDEBAR_PET,
+-    SIDEBAR_PID, SIDEBAR_POSITION, SIDEBAR_REPO_FILTER, SIDEBAR_WIDTH, SIDEBAR_WORKTREE_SPAWN,
++    SIDEBAR_COLOR_AGENT_PI, SIDEBAR_COLOR_ALL, SIDEBAR_COLOR_BORDER, SIDEBAR_COLOR_BRANCH,
++    SIDEBAR_COLOR_COMMIT_HASH, SIDEBAR_COLOR_DIFF_ADDED, SIDEBAR_COLOR_DIFF_DELETED,
++    SIDEBAR_COLOR_ERROR, SIDEBAR_COLOR_FILE_CHANGE, SIDEBAR_COLOR_FILTER_INACTIVE,
++    SIDEBAR_COLOR_IDLE, SIDEBAR_COLOR_PET_BODY, SIDEBAR_COLOR_PET_EYE, SIDEBAR_COLOR_PORT,
++    SIDEBAR_COLOR_PR_LINK, SIDEBAR_COLOR_RESPONSE_ARROW, SIDEBAR_COLOR_RUNNING,
++    SIDEBAR_COLOR_SECTION_TITLE, SIDEBAR_COLOR_SELECTION, SIDEBAR_COLOR_SESSION,
++    SIDEBAR_COLOR_SUBAGENT, SIDEBAR_COLOR_TASK_PROGRESS, SIDEBAR_COLOR_TEXT_ACTIVE,
++    SIDEBAR_COLOR_TEXT_INACTIVE, SIDEBAR_COLOR_TEXT_MUTED, SIDEBAR_COLOR_WAIT_REASON,
++    SIDEBAR_COLOR_WAITING, SIDEBAR_CURSOR, SIDEBAR_ENABLED, SIDEBAR_FILTER, SIDEBAR_HEADER,
++    SIDEBAR_ICON_ALL, SIDEBAR_ICON_BACKGROUND, SIDEBAR_ICON_ERROR, SIDEBAR_ICON_IDLE,
++    SIDEBAR_ICON_RUNNING, SIDEBAR_ICON_UNKNOWN, SIDEBAR_ICON_WAITING,
++    SIDEBAR_NOTIFICATION_ACTIVATE, SIDEBAR_NOTIFICATION_IGNORE_DND, SIDEBAR_NOTIFICATION_SOUND,
++    SIDEBAR_NOTIFICATIONS, SIDEBAR_NOTIFICATIONS_EVENTS, SIDEBAR_PET, SIDEBAR_PID,
++    SIDEBAR_POSITION, SIDEBAR_REPO_FILTER, SIDEBAR_WIDTH, SIDEBAR_WORKTREE_SPAWN,
+     get_all_global_options, get_option, get_pane_option_value, set_pane_option, unset_pane_option,
+ };
+ pub use panes::{
+@@ -39,8 +40,8 @@ pub use panes::{
+ pub use query::query_sessions;
+ pub(crate) use query::query_sessions_with_process_snapshot;
+ pub use types::{
+-    AgentType, CLAUDE_AGENT, CODEX_AGENT, OPENCODE_AGENT, PaneInfo, PaneStatus, PermissionMode,
+-    SessionInfo, WindowInfo, WorktreeMetadata,
++    AgentType, CLAUDE_AGENT, CODEX_AGENT, OPENCODE_AGENT, PI_AGENT, PaneInfo, PaneStatus,
++    PermissionMode, SessionInfo, WindowInfo, WorktreeMetadata,
+ };
+ 
+ #[cfg(test)]
+diff --git a/src/tmux/options.rs b/src/tmux/options.rs
+index 13b3718..e27884d 100644
+--- a/src/tmux/options.rs
++++ b/src/tmux/options.rs
+@@ -125,6 +125,7 @@ pub const SIDEBAR_COLOR_FILTER_INACTIVE: &str = "@sidebar_color_filter_inactive"
+ pub const SIDEBAR_COLOR_AGENT_CLAUDE: &str = "@sidebar_color_agent_claude";
+ pub const SIDEBAR_COLOR_AGENT_CODEX: &str = "@sidebar_color_agent_codex";
+ pub const SIDEBAR_COLOR_AGENT_OPENCODE: &str = "@sidebar_color_agent_opencode";
++pub const SIDEBAR_COLOR_AGENT_PI: &str = "@sidebar_color_agent_pi";
+ pub const SIDEBAR_COLOR_PET_BODY: &str = "@sidebar_color_pet_body";
+ pub const SIDEBAR_COLOR_PET_EYE: &str = "@sidebar_color_pet_eye";
+ pub const SIDEBAR_COLOR_TEXT_ACTIVE: &str = "@sidebar_color_text_active";
+diff --git a/src/tmux/query.rs b/src/tmux/query.rs
+index ab27d3c..ade2ae9 100644
+--- a/src/tmux/query.rs
++++ b/src/tmux/query.rs
+@@ -276,7 +276,10 @@ fn parse_pane_fields_with_processes(
+     // is gone. Subsequent polls short-circuit at the `AgentType::from_label`
+     // check above once `@pane_agent` has been cleared. Claude is excluded
+     // because its SessionEnd hook drives cleanup instead.
+-    if matches!(agent, AgentType::Codex | AgentType::OpenCode) && is_shell_command(current_command)
++    if matches!(
++        agent,
++        AgentType::Codex | AgentType::OpenCode | AgentType::Pi
++    ) && is_shell_command(current_command)
+     {
+         let agent_still_alive = pane_pid
+             .and_then(|pid| {
+@@ -444,8 +447,12 @@ fn pane_output_needs_process_snapshot(all_panes_output: &str) -> bool {
+             return false;
+         }
+         let pane_fields = &parts[session_line_field::PANE_LINE_OFFSET..];
+-        AgentType::from_label(&pane_fields[pane_line_field::AGENT])
+-            .is_some_and(|agent| matches!(agent, AgentType::Codex | AgentType::OpenCode))
++        AgentType::from_label(&pane_fields[pane_line_field::AGENT]).is_some_and(|agent| {
++            matches!(
++                agent,
++                AgentType::Codex | AgentType::OpenCode | AgentType::Pi
++            )
++        })
+     })
+ }
+ 
+@@ -1058,6 +1065,87 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn parse_pane_line_recognises_live_pi_pane() {
++        // Pi runs under Node with its process title set to `pi`, so tmux
++        // reports `node` as the pane's current command.
++        let mut fields = full_fields();
++        fields[pane_line_field::AGENT] = "pi";
++        fields[pane_line_field::PANE_CURRENT_COMMAND] = "node";
++
++        let pane_info =
++            parse_pane_line(&make_pane_line(&fields)).expect("a pi pane should be listed");
++
++        assert_eq!(pane_info.agent.as_str(), "pi");
++        assert_eq!(pane_info.permission_mode, PermissionMode::Default);
++    }
++
++    #[test]
++    fn parse_pane_fields_keeps_pi_shell_pane_when_process_is_alive() {
++        let _guard = test_mock::install();
++        let pane = "%PI_LIVE";
++        test_mock::set(pane, PANE_AGENT, "pi");
++        test_mock::set(pane, PANE_PROMPT, "keep me");
++
++        let mut fields = full_fields();
++        fields[pane_line_field::PANE_ID] = pane;
++        fields[pane_line_field::AGENT] = "pi";
++        fields[pane_line_field::PANE_CURRENT_COMMAND] = "zsh";
++        fields[pane_line_field::PANE_PID] = "300";
++        let fields = field_strings(&fields);
++        let snapshot = process_snapshot("300 1 zsh zsh -c pi\n301 300 pi pi \n");
++
++        let pane_info = parse_pane_fields_with_processes(&fields, Some(&snapshot))
++            .expect("live pi child process should keep pane visible");
++
++        assert_eq!(pane_info.agent.as_str(), "pi");
++        assert_eq!(
++            test_mock::get(pane, PANE_PROMPT).as_deref(),
++            Some("keep me"),
++            "live pi panes must not be swept just because tmux reports a shell"
++        );
++    }
++
++    #[test]
++    fn parse_pane_line_wipes_stale_state_for_pi_shell_pane() {
++        // Pi fires `session_shutdown` on a normal exit, but not when it is
++        // killed outright; a pane that has dropped back to the shell must not
++        // keep a pi row forever.
++        let _guard = test_mock::install();
++        let pane = "%PI_STALE";
++        test_mock::set(pane, PANE_AGENT, "pi");
++        test_mock::set(pane, PANE_PROMPT, "previous pi prompt");
++        test_mock::set(pane, PANE_STATUS, "running");
++        test_mock::set(pane, PANE_CWD, "/repo/pi");
++
++        let mut fields = full_fields();
++        fields[pane_line_field::PANE_ID] = pane;
++        fields[pane_line_field::AGENT] = "pi";
++        fields[pane_line_field::PANE_CURRENT_COMMAND] = "zsh";
++
++        assert!(parse_pane_line(&make_pane_line(&fields)).is_none());
++        for key in &[PANE_AGENT, PANE_PROMPT, PANE_STATUS, PANE_CWD] {
++            assert!(
++                !test_mock::contains(pane, key),
++                "{key} must be cleared when a pi pane falls back to shell"
++            );
++        }
++    }
++
++    #[test]
++    fn pane_output_needs_process_snapshot_for_pi_panes() {
++        // Without a process snapshot the shell-fallback check cannot tell a
++        // live pi from a dead one, so a pi pane has to request one.
++        let mut pane_fields = full_fields();
++        pane_fields[pane_line_field::AGENT] = "pi";
++        let mut line_fields = vec![""; session_line_field::PANE_LINE_OFFSET];
++        line_fields.extend(pane_fields);
++
++        assert!(pane_output_needs_process_snapshot(&make_pane_line(
++            &line_fields
++        )));
++    }
++
+     #[test]
+     fn parse_pane_line_wipes_stale_state_for_codex_shell_pane() {
+         // Codex shares the same shell-fallback sweep path as OpenCode —
+diff --git a/src/tmux/types.rs b/src/tmux/types.rs
+index d515c49..37cbd37 100644
+--- a/src/tmux/types.rs
++++ b/src/tmux/types.rs
+@@ -1,6 +1,7 @@
+ pub const CLAUDE_AGENT: &str = "claude";
+ pub const CODEX_AGENT: &str = "codex";
+ pub const OPENCODE_AGENT: &str = "opencode";
++pub const PI_AGENT: &str = "pi";
+ 
+ #[derive(Debug, Clone)]
+ pub struct PaneInfo {
+@@ -92,6 +93,7 @@ pub enum AgentType {
+     Claude,
+     Codex,
+     OpenCode,
++    Pi,
+     #[allow(dead_code)]
+     Unknown,
+ }
+@@ -119,6 +121,7 @@ impl AgentType {
+             CLAUDE_AGENT => Some(Self::Claude),
+             CODEX_AGENT => Some(Self::Codex),
+             OPENCODE_AGENT => Some(Self::OpenCode),
++            PI_AGENT => Some(Self::Pi),
+             _ => None,
+         }
+     }
+@@ -128,6 +131,7 @@ impl AgentType {
+             Self::Claude => CLAUDE_AGENT,
+             Self::Codex => CODEX_AGENT,
+             Self::OpenCode => OPENCODE_AGENT,
++            Self::Pi => PI_AGENT,
+             Self::Unknown => "unknown",
+         }
+     }
+@@ -204,6 +208,13 @@ mod tests {
+         assert_eq!(AgentType::from_label(""), None);
+     }
+ 
++    #[test]
++    fn agent_type_from_label_recognises_pi() {
++        let pi = AgentType::from_label("pi").expect("pi should be a known agent label");
++        assert_eq!(pi.as_str(), "pi");
++        assert_eq!(pi.label(), "pi");
++    }
++
+     #[test]
+     fn agent_type_label() {
+         assert_eq!(AgentType::Claude.label(), "claude");
+diff --git a/src/ui/colors.rs b/src/ui/colors.rs
+index 956990c..131f6f1 100644
+--- a/src/ui/colors.rs
++++ b/src/ui/colors.rs
+@@ -23,6 +23,7 @@ pub struct ColorTheme {
+     pub agent_claude: Color,
+     pub agent_codex: Color,
+     pub agent_opencode: Color,
++    pub agent_pi: Color,
+     pub pet_body: Color,
+     pub pet_eye: Color,
+     pub text_active: Color,
+@@ -63,6 +64,7 @@ impl Default for ColorTheme {
+             agent_claude: Color::Indexed(174),
+             agent_codex: Color::Indexed(141),
+             agent_opencode: Color::Indexed(117),
++            agent_pi: Color::Indexed(176),
+             pet_body: Color::Indexed(208),
+             pet_eye: Color::Indexed(114),
+             text_active: Color::Indexed(255),
+@@ -119,6 +121,7 @@ impl ColorTheme {
+         theme.agent_claude = read(tmux::SIDEBAR_COLOR_AGENT_CLAUDE, theme.agent_claude);
+         theme.agent_codex = read(tmux::SIDEBAR_COLOR_AGENT_CODEX, theme.agent_codex);
+         theme.agent_opencode = read(tmux::SIDEBAR_COLOR_AGENT_OPENCODE, theme.agent_opencode);
++        theme.agent_pi = read(tmux::SIDEBAR_COLOR_AGENT_PI, theme.agent_pi);
+         theme.pet_body = read(tmux::SIDEBAR_COLOR_PET_BODY, theme.pet_body);
+         theme.pet_eye = read(tmux::SIDEBAR_COLOR_PET_EYE, theme.pet_eye);
+         theme.text_active = read(tmux::SIDEBAR_COLOR_TEXT_ACTIVE, theme.text_active);
+@@ -165,6 +168,7 @@ impl ColorTheme {
+             AgentType::Claude => self.agent_claude,
+             AgentType::Codex => self.agent_codex,
+             AgentType::OpenCode => self.agent_opencode,
++            AgentType::Pi => self.agent_pi,
+             AgentType::Unknown => self.status_unknown,
+         }
+     }
+@@ -246,6 +250,24 @@ mod tests {
+         assert_eq!(theme.agent_color(&AgentType::Unknown), theme.status_unknown);
+     }
+ 
++    #[test]
++    fn agent_color_pi_has_its_own_default() {
++        let theme = ColorTheme::default();
++        let pi = AgentType::from_label("pi").expect("pi should be a known agent label");
++        assert_eq!(theme.agent_color(&pi), Color::Indexed(176));
++    }
++
++    #[test]
++    fn from_options_reads_pi_agent_color() {
++        let mut options = std::collections::HashMap::new();
++        options.insert("@sidebar_color_agent_pi".to_string(), "#d33682".to_string());
++
++        let theme = ColorTheme::from_options(&options);
++
++        let pi = AgentType::from_label("pi").expect("pi should be a known agent label");
++        assert_eq!(theme.agent_color(&pi), Color::Rgb(0xd3, 0x36, 0x82));
++    }
++
+     #[test]
+     fn pet_color_defaults_match_current_palette() {
+         let theme = ColorTheme::default();

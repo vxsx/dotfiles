@@ -313,6 +313,9 @@ rm -f "$CACHE/bin/tmux-agent-sidebar"
 ln -s ~/.tmux/plugins/tmux-agent-sidebar/bin/tmux-agent-sidebar "$CACHE/bin/tmux-agent-sidebar"
 ```
 
+Each extra profile needs this once. A new profile needs no sidebar change —
+0005 already scans every `~/.claude*/sessions` — only this per-profile install.
+
 ## Reapplying after a plugin update
 
 ```sh
@@ -463,3 +466,127 @@ rows, so its line numbers are not click rows.
 
 Read at render time, so unlike 0002/0010 there is no option to restart for —
 but the binary itself needs the usual sidebar restart after a rebuild.
+
+## `0012-pi-agent.patch`
+
+Local only. Adds [Pi](https://pi.dev) as a fourth agent type next to Claude,
+Codex and OpenCode, so an interactive `pi` in a tmux pane gets a sidebar row:
+running/idle status with the prompt, the final reply (`▷ …`), tool activity,
+the `WAITING` marker, desktop notifications, and cleanup on exit.
+
+Two halves, and both are needed:
+
+**The plugin side (this patch)** is `src/adapter/pi.rs` plus one-line
+registrations: `AgentType::Pi`, the `pi` label, `resolve_adapter`, a row colour
+(`@sidebar_color_agent_pi`, default xterm 176; set to Solarized magenta in both
+palette files), and Pi added to the shell-fallback sweep in `tmux/query.rs` so a
+`kill -9`'d pi does not leave a row behind.
+
+**The Pi side** is an extension, `pi/tmux-agent-sidebar.ts` in this directory.
+Pi has no hook config file; the extension forwards lifecycle events to
+`hook.sh pi <event>`. It is not part of the patch because it is Pi
+configuration, not plugin source. Install it with a symlink (Pi discovers
+symlinked files in its extensions directory):
+
+```sh
+mkdir -p ~/.pi/agent/extensions
+ln -s ~/.dotfiles/patches/tmux-agent-sidebar/pi/tmux-agent-sidebar.ts \
+      ~/.pi/agent/extensions/tmux-agent-sidebar.ts
+```
+
+It calls `~/.tmux/plugins/tmux-agent-sidebar/hook.sh`; set
+`TMUX_AGENT_SIDEBAR_HOOK` to point it elsewhere. After a plugin update and
+before the patches are reapplied, the stock binary does not know the `pi` agent
+and exits silently, so pi keeps working and just has no row.
+
+Event mapping (Pi extension event → hook event):
+
+| Pi | hook | notes |
+| --- | --- | --- |
+| `session_start` | `session-start` | `reason: resume` shows the "resumed" hint; `new`/`fork`/`reload` start a clean row |
+| `before_agent_start` | `user-prompt-submit` | carries the prompt |
+| `tool_execution_end` | `activity-log` | `bash`/`read`/… normalised to `Bash`/`Read`/…; `path` copied to `file_path` |
+| `agent_settled` | `stop` / `stop-failure` | **not** `agent_end`, which can be followed by a retry or a queued message |
+| `agent_settled` with `aborted` | `stop` + `aborted: true` | see below |
+| `ui_prompt_start` during a run | `notification` | `WAITING`; `ui_prompt_end` flips back to running |
+| `session_shutdown` with `quit` | `session-end` | awaited, since pi exits right after |
+
+Decisions worth keeping:
+
+- **Escape is not a completion.** `on_stop` always raises the "task completed"
+  notification, and Claude Code simply never fires `Stop` on an interrupt (its
+  row stays `running`). For pi the adapter turns an aborted `stop` into the
+  `SessionStart` event with source `interrupt` — the same reset-to-idle a
+  session start performs, minus the notification. Adding a real "interrupted"
+  variant to `AgentEvent` would have touched every adapter and its tests.
+- **Headless pi is ignored** (`ctx.mode !== "tui"`), for the same reason as
+  0007: a `pi -p` started by another agent's shell tool inherits that agent's
+  `$TMUX_PANE` and would overwrite its row.
+- **Dialogs only count mid-run.** `ui_prompt_start` also fires for `/model`,
+  `/login` and other things the user opens themselves; flagging those would
+  raise a "permission required" notification for nothing.
+- **Hooks are queued**, one at a time in event order, without blocking pi. Each
+  hook rewrites `@pane_status`, so a slow `activity-log` overtaken by the `stop`
+  behind it would leave the row stuck on `running`.
+- **The row title is just `pi`.** Session names come from Claude's
+  `sessions/*.json`; pi's `/name` is not wired up.
+
+Tests: the adapter's are in `src/adapter/pi.rs`, `tmux/query.rs`, `tmux/types.rs`
+and `ui/colors.rs` (run as described under *Running the tests*). The extension's
+are next to it and need nothing but a Node that runs TypeScript directly
+(written against 24) — they drive it through a fake Pi API with `hook.sh`
+replaced by a recorder:
+
+```sh
+node --test ~/.dotfiles/patches/tmux-agent-sidebar/pi/
+```
+
+Hook-path changes are live immediately; the row itself needs the sidebars
+restarted onto the new binary.
+
+## `0013-wrap-row-title.patch`
+
+Local only (2026-12-11). An agent row's title — the session name, or the agent
+label when there is none — **wraps** instead of being cut to one line with `…`.
+Claude Code now names every session, so titles are routinely wider than the
+sidebar and the truncated ones were unreadable.
+
+```
+┃ ⠋ Frontend worktrees  2m5s
+┃   setup and the cleanup of
+┃   stale ones
+```
+
+- **Hanging indent.** Continuation lines start under the title's first
+  character, so the status icon stands alone in its column. Only the first line
+  shares its row with the elapsed time (or `WAITING`), so only it gives up that
+  room; the rest run to the edge. The `┃`/`▌` marker and the selection
+  background cover every title line.
+- **Capped at 3 lines** (`MAX_TITLE_LINES` in `row/status.rs`, the same cap the
+  prompt has), the last ending in `…`, so a pathological `/rename` cannot push
+  the list off-screen. Not an option: threading one would mean the 11-argument
+  `render_pane_lines_with_ports` signature (see 0010's note).
+- **The permission badge** (`auto`, `plan`, `!` …) follows the title's last
+  word. If it does not fit there it takes a line of its own; if the title is
+  already at its cap, the last line is shortened instead, so `!` is never lost.
+- **Click targets.** Every line already mapped to its agent through
+  `line_to_row`, so clicks and scrolling needed nothing. The one hard-coded
+  offset was the worktree-remove `×`, assumed at `status line + 1`; it now
+  counts the status lines with `row::status_line_count`, which shares its
+  layout code with the renderer so the two cannot disagree. (Dormant here:
+  `@sidebar_branch_row off` removes that row.)
+
+Also fixes `wrap_text`, which the prompt rows use too: when a line filled
+exactly up to a space it backed off to the *previous* space, breaking one word
+early (`hello world foo` at width 11 gave `hello` / `world foo`). It now breaks
+at the boundary it reached. It also breaks just *after* a hyphen when that
+keeps more of the line than the last space — slug-style names
+(`release-02-migrations-pipelines`) have no spaces and were cut mid-word
+(`…pipeline` / `s`). `wrap_text_hanging` (first line narrower than the rest) is
+the same function with two widths.
+
+Changes upstream's `snapshot_long_session_name_truncated_keeps_elapsed_visible`
+into `…_wraps_keeps_elapsed_visible`, rendered 2 rows taller so the whole block
+is in view (in a 2-row list the auto-scroll shows the bottom of a tall block).
+
+Read at render time; needs the usual sidebar restart after the rebuild.
