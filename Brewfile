@@ -73,8 +73,6 @@ brew "pinentry"
 brew "gnupg"
 # Open source programming language to build simple/reliable/efficient software
 brew "go"
-# Agent multiplexer that lives in your terminal
-brew "herdr"
 # Improved top (interactive process viewer)
 brew "htop"
 # User-friendly cURL replacement (command-line HTTP client)
@@ -85,8 +83,6 @@ brew "icloudpd"
 brew "jq"
 # Handy way to save and run project-specific commands
 brew "just"
-# Simple terminal UI for git commands
-brew "lazygit"
 # Access large language models from the command-line
 brew "llm"
 # Find what models run on your hardware
