@@ -158,7 +158,6 @@ cask "ngrok"
 # QuickLook extension for native video preview
 cask "ptaru/tap/vidpreview", trusted: true
 cask "1password"
-cask "alfred"
 cask "anki"
 cask "arturia-software-center"
 cask "calibre"
