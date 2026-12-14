@@ -1,5 +1,4 @@
 tap "cormacrelf/tap"
-tap "homebrew/services"
 tap "ptaru/tap"
 tap "stripe/stripe-cli"
 # ACME client
