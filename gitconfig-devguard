@@ -2,9 +2,7 @@
 # includeIf blocks at the end of ~/.dotfiles/gitconfig, so it applies to any
 # clone pointing at github.com/devguardch/* no matter where it lives on disk.
 #
-# Exists because the global default is still a divio address, and GitHub
-# attributes commits by email: a clone that misses this ends up with
-# vadim.sikora@divio.com on its commits.
+# Only the email: with GPG, git picks the key whose uid matches the committer
+# email; a machine that signs with SSH sets user.signingkey locally.
 [user]
     email = vadim.sikora@devguard.ch
-    signingkey = vadim.sikora@devguard.ch
