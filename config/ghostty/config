@@ -1,0 +1,60 @@
+# Font configuration
+font-size = 16
+font-family = Operator Mono
+font-style = Book
+font-family-bold = Operator Mono
+font-style-bold = Bold
+font-family-bold-italic = Operator Mono
+font-style-bold-italic = Bold Italic
+font-family-italic = Operator Mono
+font-style-italic = Book Italic
+font-thicken = true
+font-thicken-strength = 12
+adjust-cell-width = -1
+
+# Window configuration
+macos-titlebar-style = hidden
+# macos-icon = chalkboard
+
+# `macos-non-native-fullscreen` only picks WHICH fullscreen a toggle produces.
+# `fullscreen` is what actually starts windows in it -- without this, every new
+# window opens as a plain (maximized) window with macOS rounded corners until
+# fn+F is pressed. Keep these two in sync.
+fullscreen = non-native-visible-menu
+macos-non-native-fullscreen = visible-menu
+
+macos-window-shadow = false
+
+# Strips the native border/rounded corners in ANY window state, not just
+# fullscreen. Disables macOS native tabs (using tmux instead) and native
+# fullscreen -- non-native fullscreen above is unaffected.
+window-decoration = none
+
+# Redundant while `fullscreen` is set; only matters if fullscreen is ever off.
+maximize = true
+window-padding-x = 0
+window-padding-y = 0
+
+# Selection/Clipboard
+copy-on-select = clipboard
+
+theme = light:Iterm2 Solarized Light,dark:Iterm2 Solarized Dark
+
+cursor-style = block
+cursor-style-blink = false
+shell-integration-features = no-cursor
+
+# Keybindings
+# Alt+Space sends literal space
+keybind = alt+space=text:\x20
+
+# Ctrl+Left/Right for word navigation (sends ESC b / ESC f)
+keybind = ctrl+left=text:\x1bb
+keybind = ctrl+right=text:\x1bf
+
+# Alt+Left/Right for beginning/end of line (sends ESC O H / ESC O F)
+keybind = alt+left=text:\x1bOH
+keybind = alt+right=text:\x1bOF
+
+# Shift+Return sends ESC + Return
+keybind = shift+enter=text:\x1b\x0d
