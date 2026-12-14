@@ -110,3 +110,7 @@ function convert() {
 function brain() {
     cd ~/Library/Mobile\ Documents/iCloud\~md\~obsidian/Documents/Brain && claude
 }
+
+function chrome() {
+    open -a "Google Chrome" --args --silent-debugger-extension-api
+}
