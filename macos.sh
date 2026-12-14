@@ -106,6 +106,10 @@ off 163 65535 65535 0       # Notification Center
 off 164 65535 65535 0
 off 176
 off 179 65535 65535 0
+# Spotlight on ⌃Space instead of ⌘Space; ⌃Space is free because the input
+# source shortcuts (60, 61) are off.
+defaults write com.apple.symbolichotkeys AppleSymbolicHotKeys -dict-add 64 \
+  '<dict><key>enabled</key><true/><key>value</key><dict><key>parameters</key><array><integer>32</integer><integer>49</integer><integer>262144</integer></array><key>type</key><string>standard</string></dict></dict>'
 /System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u 2>/dev/null
 
 # ── Scrolling, mouse, trackpad ──────────────────────────────────────────────
