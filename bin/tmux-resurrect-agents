@@ -1,0 +1,542 @@
+#!/usr/bin/python3
+"""tmux-resurrect-agents — the glue that makes tmux-resurrect bring back Claude
+Code sessions (and keeps the agent sidebar from scrambling restored layouts).
+
+Wired up in ~/.dotfiles/tmux.conf. Subcommands:
+
+  save FILE   @resurrect-hook-post-save-layout. tmux-resurrect records a pane's
+              process as plain `ps` text, which for a Claude pane is the launch
+              command — re-running that would start a NEW conversation and
+              re-send the initial prompt. This rewrites each Claude pane's
+              entry in FILE to the command that resumes the conversation that
+              is live in it right now:
+
+                [cd DIR &&] [CLAUDE_CONFIG_DIR=…] command claude --resume ID [flags]
+
+              The pane → session map comes from Claude's own registry of live
+              sessions (<config dir>/sessions/<pid>.json, every ~/.claude and
+              ~/.claude-* dir). Session-scoped flags (--add-dir, --model,
+              --settings, …) are read from the process's real argv; the
+              positional prompt is never carried over.
+              Sidebar panes are tagged so `restored` can deal with them.
+
+  restored    @resurrect-hook-post-restore-all. A sidebar pane comes back as an
+              empty shell squatting in the layout: kill it and re-open a real
+              sidebar in that window.
+
+  boot        Run once per tmux server (guarded in tmux.conf). Restores the
+              saved state when tmux was started bare (`tmux` → lone session
+              "0"); a server started by tmuxinator or a script is left alone
+              (restoring into it would interleave two layouts) and gets a
+              one-line hint instead. Then autosaves every
+              @resurrect-autosave-minutes (default 5) for the server's life.
+              Why not tmux-continuum: it drives its timer from status-right,
+              which darkmode.zsh rewrites on every appearance change, so
+              autosave would silently stop at the first light/dark switch.
+
+  previous [FILE]
+              Restore what the PREVIOUS tmux server had (snapshotted by `boot`
+              before this server's first autosave could replace it), or any
+              older save FILE from the resurrect dir. Bound to prefix + R.
+
+  status      Print the last save and which Claude sessions it would resume.
+
+Log: <resurrect dir>/agents.log
+"""
+import ctypes
+import ctypes.util
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+PLUGIN = os.path.join(HOME, ".tmux/plugins/tmux-resurrect")
+DEFAULT_CONFIG = os.path.join(HOME, ".claude")
+SIDEBAR_MARK = "@pane_role=sidebar"
+LINE_TYPES = ("pane", "window", "state", "grouped_session")
+SHELLS = ("zsh", "bash", "sh", "fish", "-zsh", "-bash")
+UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+
+# `claude` flags worth carrying into the resume command, by arity (checked
+# against `claude --help`). Anything not listed — unknown flags, their values
+# and above all the positional prompt — is dropped: a wrong guess here must
+# never be able to re-send a prompt.
+KEEP_BARE = {
+    "--allow-dangerously-skip-permissions", "--bare", "--brief", "--chrome",
+    "--no-chrome", "--dangerously-skip-permissions", "--disable-slash-commands",
+    "--ide", "--restricted", "--safe-mode", "--strict-mcp-config", "--verbose",
+}
+KEEP_ONE = {
+    "--agent", "--append-system-prompt", "--autocompact", "--effort",
+    "--fallback-model", "--model", "--permission-mode", "--plugin-dir",
+    "--setting-sources", "--settings", "--system-prompt",
+}
+KEEP_MANY = {
+    "--add-dir", "--allowedTools", "--allowed-tools", "--betas",
+    "--disallowedTools", "--disallowed-tools", "--mcp-config", "--tools",
+}
+
+
+def tmux(*args):
+    r = subprocess.run(("tmux",) + args, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, universal_newlines=True)
+    return r.stdout.rstrip("\n") if r.returncode == 0 else ""
+
+
+def resurrect_dir():
+    opt = tmux("show-option", "-gqv", "@resurrect-dir")
+    if opt:
+        return opt.replace("$HOME", HOME).replace("~", HOME)
+    legacy = os.path.join(HOME, ".tmux/resurrect")
+    if os.path.isdir(legacy):
+        return legacy
+    data = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share")
+    return os.path.join(data, "tmux/resurrect")
+
+
+def log(msg, directory=None):
+    try:
+        path = os.path.join(directory or resurrect_dir(), "agents.log")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if os.path.exists(path) and os.path.getsize(path) > 300000:
+            with open(path, errors="replace") as f:
+                keep = f.read()[-100000:]
+            with open(path, "w") as f:
+                f.write(keep)
+        with open(path, "a") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except OSError:
+        pass
+
+
+# ── process inspection ────────────────────────────────────────────────────
+
+def argv_of(pid):
+    """Exact argv of a process (macOS KERN_PROCARGS2). `ps` joins the
+    arguments with spaces, which cannot be split back apart."""
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+        size = ctypes.c_size_t(1048576)       # kern.argmax
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+            return None
+        raw = buf.raw[:size.value]
+        argc = struct.unpack("i", raw[:4])[0]
+        rest = raw[4:]
+        i = rest.index(b"\0")                 # end of the executable path
+        while i < len(rest) and rest[i] == 0:
+            i += 1                            # padding before argv[0]
+        return [a.decode("utf-8", "replace") for a in rest[i:].split(b"\0")[:argc]]
+    except (OSError, ValueError, struct.error, AttributeError):
+        return None
+
+
+def claude_args(argv):
+    """Arguments after the `claude` executable, or None if this isn't one."""
+    start = None
+    for i, a in enumerate(argv[:2]):  # `claude …` or `node …/cli.js …`
+        base = os.path.basename(a)
+        if base in ("claude", "cli.js") or re.fullmatch(r"\d+\.\d+\.\d+", base):
+            start = i + 1
+    return None if start is None else argv[start:]
+
+
+def kept_flags(args):
+    groups, i = [], 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        flag, eq, val = a.partition("=") if a.startswith("--") else (a, "", "")
+        if flag in KEEP_BARE and not eq:
+            groups.append([flag])
+        elif flag in KEEP_ONE:
+            if eq:
+                groups.append([flag, val])
+            elif i < len(args):
+                groups.append([flag, args[i]])
+                i += 1
+        elif flag in KEEP_MANY:
+            vals = [val] if eq else []
+            while i < len(args) and not args[i].startswith("-"):
+                vals.append(args[i])
+                i += 1
+            if flag == "--add-dir":
+                vals = [v for v in vals if os.path.isdir(v)]
+            if vals:
+                groups.append([flag] + vals)
+    # The save file is one line per pane and the command is typed into a shell:
+    # leave out anything that cannot survive that.
+    return [g for g in groups
+            if not any(len(v) > 4000 or re.search(r"[\x00-\x1f\x7f]", v) for v in g[1:])]
+
+
+# ── Claude's registry of live sessions ────────────────────────────────────
+
+def live_sessions(home=HOME):
+    best = {}
+    for path in (glob.glob(os.path.join(home, ".claude", "sessions", "*.json")) +
+                 glob.glob(os.path.join(home, ".claude-*", "sessions", "*.json"))):
+        try:
+            with open(path) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            continue
+        pid, sid = d.get("pid"), d.get("sessionId")
+        if not isinstance(pid, int) or not isinstance(sid, str):
+            continue
+        if not re.fullmatch(UUID, sid) or d.get("kind", "interactive") != "interactive":
+            continue
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            continue  # stale file from a session that died without cleaning up
+        d["_config"] = os.path.dirname(os.path.dirname(path))
+        if pid not in best or d.get("startedAt", 0) > best[pid].get("startedAt", 0):
+            best[pid] = d
+    return best
+
+
+def transcript_of(config, sid):
+    hits = glob.glob(os.path.join(glob.escape(config), "projects", "*", sid + ".jsonl"))
+    return hits[0] if hits else None
+
+
+def session_dir(transcript, fallback):
+    """The directory the conversation belongs to: `--resume` looks it up
+    relative to the current directory."""
+    try:
+        with open(transcript, errors="replace") as f:
+            for line in f.read(2000000).split("\n"):
+                if '"cwd"' not in line:
+                    continue
+                try:
+                    cwd = json.loads(line).get("cwd")
+                except ValueError:
+                    continue
+                if isinstance(cwd, str) and os.path.isdir(cwd):
+                    return cwd
+    except OSError:
+        pass
+    return fallback
+
+
+def resume_command(sess, pane_path):
+    """(command, None) or (None, reason)."""
+    config, sid, pid = sess["_config"], sess["sessionId"], sess["pid"]
+    argv = argv_of(pid)
+    args = claude_args(argv) if argv else None
+    if args is None:
+        return None, "pid %s is not a claude process" % pid
+    transcript = transcript_of(config, sid)
+    if not transcript:
+        return None, "no transcript yet (nothing to resume)"
+    directory = session_dir(transcript, sess.get("cwd") or pane_path)
+    q = shlex.quote
+    parts = []
+    if os.path.realpath(directory) != os.path.realpath(pane_path):
+        parts += ["cd", q(directory), "&&"]
+    if os.path.realpath(config) != os.path.realpath(DEFAULT_CONFIG):
+        parts.append("CLAUDE_CONFIG_DIR=" + q(config))
+    # `command` skips the claude() shell function, which picks a config dir
+    # from $PWD; the registry already says which one this session lives in.
+    parts += ["command", "claude", "--resume", sid]
+    name = sess.get("name")
+    if sess.get("nameSource") == "user" and isinstance(name, str) \
+            and name and not re.search(r"[\x00-\x1f\x7f]", name):
+        parts += ["-n", q(name)]
+    for group in kept_flags(args):
+        parts += [group[0]] + [q(v) for v in group[1:]]
+    return " ".join(parts), None
+
+
+# ── save ──────────────────────────────────────────────────────────────────
+
+def pane_table():
+    fmt = "\t".join(["#{pane_pid}", "#{session_name}", "#{window_index}",
+                     "#{pane_index}", "#{@pane_role}", "#{pane_current_path}"])
+    panes = {}
+    for line in tmux("list-panes", "-a", "-F", fmt).split("\n"):
+        f = line.split("\t")
+        if len(f) == 6 and f[0].isdigit():
+            panes[int(f[0])] = {"key": (f[1], f[2], f[3]), "role": f[4], "path": f[5]}
+    return panes
+
+
+def parent_table():
+    out = subprocess.run(["ps", "-axo", "pid=,ppid="], stdout=subprocess.PIPE,
+                         universal_newlines=True).stdout
+    table = {}
+    for line in out.split("\n"):
+        f = line.split()
+        if len(f) == 2:
+            table[int(f[0])] = int(f[1])
+    return table
+
+
+def plan_resumes(panes, home=HOME):
+    """{pane key: resume command} for every pane with a live Claude session."""
+    parents = parent_table()
+    chosen = {}  # pane pid -> (depth, -startedAt, session)
+    for pid, sess in live_sessions(home).items():
+        cur, depth = pid, 0
+        while cur > 1 and depth < 40 and cur not in panes:
+            cur, depth = parents.get(cur, 0), depth + 1
+        if cur not in panes:
+            continue  # not running inside this tmux server
+        rank = (depth, -sess.get("startedAt", 0))
+        if cur not in chosen or rank < chosen[cur][:2]:
+            chosen[cur] = rank + (sess,)
+    plan, notes = {}, []
+    for pane_pid, (_, _, sess) in chosen.items():
+        pane = panes[pane_pid]
+        cmd, why = resume_command(sess, pane["path"])
+        label = "%s:%s.%s" % pane["key"]
+        if cmd:
+            plan[pane["key"]] = cmd
+            notes.append("%s -> %s" % (label, sess["sessionId"][:8]))
+        else:
+            notes.append("%s skipped: %s" % (label, why))
+    return plan, notes
+
+
+def cmd_save(path):
+    directory = os.path.dirname(os.path.abspath(path))
+    panes = pane_table()
+    sidebars = {p["key"] for p in panes.values() if p["role"] == "sidebar"}
+    plan, notes = plan_resumes(panes)
+    with open(path, errors="surrogateescape") as f:
+        lines = f.read().split("\n")
+    out = []
+    for line in lines:
+        f = line.split("\t")
+        if f[0] not in LINE_TYPES:
+            continue  # blank, or the tail of a multi-line command (a prompt)
+        if f[0] == "pane" and len(f) >= 11:
+            key = (f[1], f[2], f[5])
+            command = "\t".join(f[10:])[1:]
+            if key in sidebars:
+                f[10:] = [":" + SIDEBAR_MARK]
+            elif key in plan:
+                # the restore side parses this file with `read`, which eats backslashes
+                f[10:] = [":" + plan[key].replace("\\", "\\\\")]
+            elif re.search(r"\bclaude (--resume|-r)\b", command):
+                # A resume we could not map. Keep the bare `--resume ID` and
+                # nothing else: `ps` text has lost its quoting, so a trailing
+                # prompt would be typed back in as fresh arguments.
+                m = re.search(r"\bclaude (?:--resume|-r)[ =](%s)" % UUID, command)
+                f[10:] = [":claude --resume " + m.group(1) if m else ":"]
+            line = "\t".join(f)
+        out.append(line)
+    tmp = path + ".agents-tmp"
+    with open(tmp, "w", errors="surrogateescape") as f:
+        f.write("\n".join(out) + "\n")
+    os.replace(tmp, path)
+    log("save: %d claude pane(s), %d sidebar(s)%s" % (
+        len(plan), len(sidebars), "".join("\n    " + n for n in sorted(notes))), directory)
+
+
+# ── restore ───────────────────────────────────────────────────────────────
+
+def pane_lines(path):
+    try:
+        with open(path, errors="surrogateescape") as f:
+            for line in f.read().split("\n"):
+                f2 = line.split("\t")
+                if f2[0] == "pane" and len(f2) >= 11:
+                    yield f2
+    except OSError:
+        return
+
+
+def cmd_restored():
+    directory = resurrect_dir()
+    doomed, windows = [], {}
+    for f in pane_lines(os.path.join(directory, "last")):
+        if "\t".join(f[10:]) != ":" + SIDEBAR_MARK:
+            continue
+        info = tmux("display-message", "-p", "-t", "=%s:%s.%s" % (f[1], f[2], f[5]),
+                    "#{pane_id}\t#{window_id}\t#{@pane_role}\t#{pane_current_command}")
+        parts = info.split("\t")
+        if len(parts) != 4:
+            continue
+        pane_id, window_id, role, current = parts
+        # Only the placeholder shell resurrect just made: never a live sidebar
+        # (restore run on a server that still has it) or a pane doing something.
+        if role != "sidebar" and current in SHELLS:
+            doomed.append(pane_id)
+            windows[window_id] = None
+    for pane_id in doomed:
+        tmux("kill-pane", "-t", pane_id)
+    sidebar_bin = tmux("show-option", "-gqv", "@agent_sidebar_bin")
+    reopened = 0
+    if sidebar_bin and os.access(sidebar_bin, os.X_OK):
+        for window_id in windows:
+            rows = tmux("list-panes", "-t", window_id, "-F",
+                        "#{@pane_role}\t#{pane_active}\t#{pane_current_path}").split("\n")
+            rows = [r.split("\t") for r in rows if r.count("\t") == 2]
+            if not rows or any(r[0] == "sidebar" for r in rows):
+                continue
+            path = next((r[2] for r in rows if r[1] == "1"), rows[0][2])
+            subprocess.run([sidebar_bin, "toggle", window_id, path],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            reopened += 1
+    log("restored: removed %d sidebar placeholder(s), reopened %d sidebar(s)"
+        % (len(doomed), reopened), directory)
+
+
+def run_restore(directory):
+    r = subprocess.run([os.path.join(PLUGIN, "scripts/restore.sh")],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    log("restore.sh exited %d" % r.returncode, directory)
+
+
+def announce(text):
+    """Status-line message on every attached client (waits for one)."""
+    for _ in range(240):
+        clients = [c for c in tmux("list-clients", "-F", "#{client_name}").split("\n") if c]
+        if clients:
+            for c in clients:
+                tmux("display-message", "-c", c, "-d", "15000", text)
+            return
+        time.sleep(0.5)
+
+
+def cmd_boot():
+    server = tmux("display-message", "-p", "#{pid}")
+    if not server:
+        return
+    directory = resurrect_dir()
+    os.makedirs(directory, exist_ok=True)
+    try:
+        minutes = max(1, int(tmux("show-option", "-gqv", "@resurrect-autosave-minutes") or 5))
+    except ValueError:
+        minutes = 5
+    # tmux.conf is loaded before the first session exists; wait for it, then
+    # give whatever started the server a moment to finish setting up.
+    for _ in range(120):
+        if tmux("list-sessions", "-F", "#{session_name}"):
+            break
+        time.sleep(0.25)
+    time.sleep(1.5)
+    last = os.path.join(directory, "last")
+    if os.path.exists(last):
+        # Snapshot the previous server's state before this one's first
+        # autosave can replace it (the pane-contents archive is a single file).
+        target = os.path.realpath(last)
+        try:
+            link = os.path.join(directory, "previous")
+            tmp = link + ".tmp"
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            os.symlink(os.path.basename(target), tmp)
+            os.replace(tmp, link)
+            archive = os.path.join(directory, "pane_contents.tar.gz")
+            if os.path.exists(archive):
+                shutil.copy2(archive, os.path.join(directory, "pane_contents.previous.tar.gz"))
+        except OSError as e:
+            log("boot: could not snapshot previous state: %s" % e, directory)
+        sessions = [s for s in tmux("list-sessions", "-F", "#{session_name}").split("\n") if s]
+        npanes = len([p for p in tmux("list-panes", "-a", "-F", "#{pane_id}").split("\n") if p])
+        bare = len(sessions) == 1 and sessions[0].isdigit() and npanes == 1
+        when = time.strftime("%a %H:%M", time.localtime(os.path.getmtime(target)))
+        if tmux("show-option", "-gqv", "@resurrect-auto-restore") == "off":
+            log("boot: auto-restore is off", directory)
+        elif bare:
+            log("boot: bare server, restoring the state saved %s" % when, directory)
+            run_restore(directory)
+        else:
+            log("boot: server started with %s; not restoring" % ", ".join(sessions), directory)
+            announce("resurrect: state saved %s NOT restored into this server "
+                     "- prefix + R brings it back" % when)
+    else:
+        log("boot: no saved state yet", directory)
+    while True:
+        due = time.time() + minutes * 60
+        while time.time() < due:
+            time.sleep(min(20, max(1, due - time.time())))
+            try:
+                os.kill(int(server), 0)
+            except (OSError, ValueError):
+                return  # tmux does not reap its jobs: leave when the server dies
+        if tmux("display-message", "-p", "#{pid}") != server:
+            return  # a different server owns the socket now; it runs its own loop
+        subprocess.run([os.path.join(PLUGIN, "scripts/save.sh"), "quiet"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def cmd_previous(arg=None):
+    directory = resurrect_dir()
+    source = os.path.join(directory, "previous")
+    if arg:
+        source = arg if os.path.isabs(arg) else os.path.join(directory, arg)
+    if not os.path.exists(source):
+        tmux("display-message", "resurrect: no previous state at %s" % source)
+        return 1
+    target = os.path.realpath(source)
+    link = os.path.join(directory, "last")
+    tmp = link + ".tmp"
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    os.symlink(os.path.basename(target), tmp)
+    os.replace(tmp, link)
+    archive = os.path.join(directory, "pane_contents.tar.gz")
+    stash = os.path.join(directory, "pane_contents.previous.tar.gz")
+    if not arg and os.path.exists(stash):
+        shutil.copy2(stash, archive)
+    elif os.path.exists(archive):
+        os.unlink(archive)  # scrollback of some other save would be wrong here
+    log("previous: restoring %s" % os.path.basename(target), directory)
+    run_restore(directory)
+    return 0
+
+
+def cmd_status():
+    directory = resurrect_dir()
+    last = os.path.join(directory, "last")
+    if not os.path.exists(last):
+        print("no saved state in %s" % directory)
+        return 1
+    target = os.path.realpath(last)
+    age = int(time.time() - os.path.getmtime(target))
+    rows = list(pane_lines(target))
+    print("%s  (saved %dm%02ds ago, %d panes in %d sessions)" % (
+        target, age // 60, age % 60, len(rows), len({r[1] for r in rows})))
+    for f in rows:
+        command = "\t".join(f[10:])[1:]
+        if "claude --resume" in command:
+            print("  %s:%s.%s  %s" % (f[1], f[2], f[5], command))
+    return 0
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    try:
+        if cmd == "save" and len(sys.argv) > 2:
+            cmd_save(sys.argv[2])
+        elif cmd == "restored":
+            cmd_restored()
+        elif cmd == "boot":
+            cmd_boot()
+        elif cmd == "previous":
+            return cmd_previous(sys.argv[2] if len(sys.argv) > 2 else None)
+        elif cmd == "status":
+            return cmd_status()
+        else:
+            sys.stderr.write(__doc__)
+            return 2
+    except Exception as e:  # a hook must never break the save it rides on
+        log("%s failed: %r" % (cmd, e))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

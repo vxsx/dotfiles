@@ -1,0 +1,47 @@
+tmux-resurrect: keep an empty pane title from shifting the save file's columns
+
+Save and restore parse each pane line with `IFS=$'\t' read`. Tab is IFS
+whitespace, so bash collapses an empty field: a pane whose title is empty
+(programs clear it via OSC 2) loses that column and its directory, active
+flag, command and pid all slide one column left. On restore the directory
+comes back as "" — new-session -c "" leaves the session with no base folder
+(#{session_path} empty), so every new window/pane in it opens in $HOME, and
+that pane's own directory is lost too. Seen on a session whose first
+pane had an empty title.
+
+Fix: save the title with a ':' prefix like the fields around it, strip it on
+restore (`${pane_title#:}`, so saves made before this patch still restore).
+Upstream (cff343c, last commit 2023-03) has no fix.
+
+Reapply after `prefix + U` updates tmux-resurrect:
+    cd ~/.tmux/plugins/tmux-resurrect && git apply ~/.dotfiles/patches/tmux-resurrect/0001-empty-pane-title.patch
+Check:  git -C ~/.tmux/plugins/tmux-resurrect diff --stat   (save.sh + restore.sh)
+
+diff --git i/scripts/restore.sh w/scripts/restore.sh
+index 1a5e3f9..7745912 100755
+--- i/scripts/restore.sh
++++ w/scripts/restore.sh
+@@ -178,6 +178,7 @@ restore_pane() {
+ 	while IFS=$d read line_type session_name window_number window_active window_flags pane_index pane_title dir pane_active pane_command pane_full_command; do
+ 		dir="$(remove_first_char "$dir")"
+ 		pane_full_command="$(remove_first_char "$pane_full_command")"
++		pane_title="${pane_title#:}" # saved with a ':' prefix (local patch); older saves have none
+ 		if [ "$session_name" == "0" ]; then
+ 			restored_session_0_true
+ 		fi
+diff --git i/scripts/save.sh w/scripts/save.sh
+index 01edcde..c785eee 100755
+--- i/scripts/save.sh
++++ w/scripts/save.sh
+@@ -39,7 +39,10 @@ pane_format() {
+ 	format+="${delimiter}"
+ 	format+="#{pane_index}"
+ 	format+="${delimiter}"
+-	format+="#{pane_title}"
++	# ':' prefix as for the fields around it: `IFS=$'\t' read` collapses an
++	# empty field (tab is IFS whitespace), so an empty title shifted the pane's
++	# directory and everything after it one column left. (local patch)
++	format+=":#{pane_title}"
+ 	format+="${delimiter}"
+ 	format+=":#{pane_current_path}"
+ 	format+="${delimiter}"
