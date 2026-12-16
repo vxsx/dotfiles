@@ -590,3 +590,25 @@ into `…_wraps_keeps_elapsed_visible`, rendered 2 rows taller so the whole bloc
 is in view (in a 2-row list the auto-scroll shows the bottom of a tall block).
 
 Read at render time; needs the usual sidebar restart after the rebuild.
+
+## `0014-notification-command.patch`
+
+Local only (2026-12-16). Adds `@sidebar_notification_command`: a program the
+sidebar runs **instead of** `terminal-notifier`, with exactly the same
+arguments (`-title … -message … -execute … -group … [-ignoreDnD] [-sound …]`).
+Unset, empty, `off` or `none` keeps `terminal-notifier`, so the patch changes
+nothing until the option is set. If the program exits non-zero or times out
+(3 s), the sidebar falls back to the `osascript` banner as before.
+
+It exists for `~/.dotfiles/bin/agent-notify-forward`, which sends the mini's
+notifications over an ssh tunnel to the laptop and otherwise runs the real
+terminal-notifier. Design: `~/.dotfiles/docs/superpowers/specs/2026-12-16-remote-agent-notifications-design.md`
+(local, git-ignored).
+
+Read on every hook fire (like 0003's sound), so setting it needs no sidebar
+restart. Also adds `command: None` to the hand-built
+`DesktopNotificationSettings` literals in the hook handler tests, as 0009 did
+for `ignore_dnd`.
+
+When creating this patch, `cargo fmt` also reflowed `src/ui/panes/row/status.rs`
+(0013's code); that change was dropped so 0014 touches only its own lines.
