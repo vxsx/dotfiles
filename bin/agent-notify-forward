@@ -1,0 +1,6 @@
+#!/usr/bin/python3
+"""Stand-in for terminal-notifier: forward to the laptop if tunnelled, else run the real one."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import agent_notify
+sys.exit(agent_notify.forward_main(sys.argv[1:]))
