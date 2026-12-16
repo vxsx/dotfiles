@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -192,7 +193,8 @@ class ForwardMainTest(unittest.TestCase):
         make_executable(fake_dir / "terminal-notifier", FAKE_NOTIFIER)
         proc, out, _ = self.run_forwarder([str(fake_dir)])
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(Path(out).read_text().splitlines(), SIDEBAR_ARGV)
+        expected = an.add_local_raise(SIDEBAR_ARGV, socket.gethostname().split(".")[0])
+        self.assertEqual(Path(out).read_text().splitlines(), expected)
 
     def test_forward_main_exits_1_without_any_notifier(self):
         proc, out, elapsed = self.run_forwarder([tempfile.mkdtemp()])
@@ -201,6 +203,31 @@ class ForwardMainTest(unittest.TestCase):
         self.assertLess(elapsed, 1.0)
 
 
+
+
+class LocalRaiseTest(unittest.TestCase):
+    def test_local_raise_command_raises_this_hosts_window_via_tmux(self):
+        argv = shlex.split(an.local_raise_command("mirrodin"))
+        self.assertEqual(argv[:3], ["/opt/homebrew/bin/tmux", "run-shell", "-b"])
+        self.assertEqual(argv[4:], [">/dev/null", "2>&1"])
+        self.assertEqual(
+            argv[3],
+            "{ /usr/bin/osascript -e 'tell application \"System Events\" to tell process \"ghostty\" to "
+            "perform action \"AXRaise\" of (first window whose name starts with \"mirrodin: \")'; "
+            "/usr/bin/open -b com.mitchellh.ghostty; } >/dev/null 2>&1; true",
+        )
+
+    def test_add_local_raise_appends_to_execute_only(self):
+        out = an.add_local_raise(SIDEBAR_ARGV, "mirrodin")
+        i = SIDEBAR_ARGV.index("-execute")
+        self.assertEqual(out[i + 1], SIDEBAR_ARGV[i + 1] + "; " + an.local_raise_command("mirrodin"))
+        self.assertEqual(out[: i + 1] + out[i + 2 :], SIDEBAR_ARGV[: i + 1] + SIDEBAR_ARGV[i + 2 :])
+        self.assertEqual(subprocess.run(["/bin/sh", "-n", "-c", out[i + 1]]).returncode, 0)
+
+    def test_add_local_raise_leaves_argv_alone_without_execute_or_with_unsafe_host(self):
+        no_exec = ["-title", "t", "-message", "m"]
+        self.assertEqual(an.add_local_raise(no_exec, "mirrodin"), no_exec)
+        self.assertEqual(an.add_local_raise(SIDEBAR_ARGV, 'a"; rm -rf ~'), SIDEBAR_ARGV)
 
 # --- receiver (laptop) -------------------------------------------------------
 
@@ -277,15 +304,25 @@ class DecodeMessageTest(unittest.TestCase):
 
 
 class BuildCommandsTest(unittest.TestCase):
-    def test_build_click_command_exact(self):
+    def test_build_click_command_runs_inside_local_tmux(self):
+        # The click runs as terminal-notifier, which 1Password won't sign for and
+        # macOS won't let raise windows; the local tmux server runs under Ghostty.
+        argv = shlex.split(an.build_click_command(H, "%12"))
+        self.assertEqual(argv[:3], ["/opt/homebrew/bin/tmux", "run-shell", "-b"])
+        self.assertEqual(argv[4:], [">/dev/null", "2>&1"])
         self.assertEqual(
-            an.build_click_command(H, "%12"),
-            "/usr/bin/ssh -o ClearAllForwardings=yes -o BatchMode=yes -o ConnectTimeout=5 mini "
+            argv[3],
+            "{ /usr/bin/ssh -o ClearAllForwardings=yes -o BatchMode=yes -o ConnectTimeout=5 mini "
             "'.dotfiles/bin/agent-notify-focus %12'; "
             "/usr/bin/osascript -e 'tell application \"System Events\" to tell process \"ghostty\" to "
             "perform action \"AXRaise\" of (first window whose name contains \"mini\")'; "
-            "/usr/bin/open -b com.mitchellh.ghostty",
+            "/usr/bin/open -b com.mitchellh.ghostty; } >/dev/null 2>&1; true",
         )
+
+    def test_build_click_command_is_valid_shell(self):
+        cmd = an.build_click_command(H, "%12")
+        for script in (cmd, shlex.split(cmd)[3]):
+            self.assertEqual(subprocess.run(["/bin/sh", "-n", "-c", script]).returncode, 0, script)
 
     def test_build_notifier_argv_passes_text_verbatim(self):
         nasty = 'say "hi" $(touch /tmp/x) `id`\nline2 \U0001f4a5'

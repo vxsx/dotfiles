@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import socket
 import sys
 import time
@@ -30,6 +31,8 @@ PROTOCOL = 1
 # sidebar kills the notifier after 3 s, and the fallback needs time too.
 ACK_TIMEOUT = 1.2
 NOTIFIER_NAME = "terminal-notifier"
+TMUX = "/opt/homebrew/bin/tmux"  # absolute: click commands and ssh commands get a bare PATH
+GHOSTTY_BUNDLE = "com.mitchellh.ghostty"
 
 # Flags of terminal-notifier that take no value; every other flag takes one.
 _VALUELESS_FLAGS = {"-ignoreDnD"}
@@ -49,6 +52,51 @@ class Notification:
 def socket_path() -> str:
     """The mini's end of the ssh forward. Expanded at call time."""
     return os.path.join(os.path.expanduser("~"), ".ssh", "agent-notify.sock")
+
+
+# --- click helpers (both sides) ----------------------------------------------
+#
+# terminal-notifier runs a click's `-execute` as itself. 1Password's ssh agent
+# never signs for it (ssh hangs 60 s, then fails) and macOS won't let it send
+# Apple events to System Events, so it cannot raise a window. The local tmux
+# server runs under Ghostty, which has both, so clicks hand their work to it
+# with `run-shell -b` and return at once. All output is discarded: run-shell
+# would otherwise show it in a pane.
+
+
+def _via_local_tmux(steps: str) -> str:
+    inner = "{ " + steps + "; } >/dev/null 2>&1; true"
+    return f"{TMUX} run-shell -b {shlex.quote(inner)} >/dev/null 2>&1"
+
+
+def _raise_and_activate(window_clause: str) -> str:
+    """Raise the Ghostty window matching `whose name <window_clause>`, then
+    bring Ghostty forward (activation alone shows the last-used window)."""
+    script = (
+        'tell application "System Events" to tell process "ghostty" to '
+        f'perform action "AXRaise" of (first window whose name {window_clause})'
+    )
+    return f"/usr/bin/osascript -e {shlex.quote(script)}; /usr/bin/open -b {GHOSTTY_BUNDLE}"
+
+
+def local_raise_command(host: str) -> str:
+    """Raise this machine's own tmux window. tmux titles windows
+    `#{host_short}: #S` (set-titles in tmux.conf)."""
+    return _via_local_tmux(_raise_and_activate(f'starts with "{host}: "'))
+
+
+def add_local_raise(argv: list[str], host: str) -> list[str]:
+    """terminal-notifier argv with the local raise appended to `-execute`.
+    The sidebar's own click only activates Ghostty, which shows whichever
+    window was used last."""
+    out = list(argv)
+    if not _SAFE_NAME.fullmatch(host):
+        return out
+    for i, arg in enumerate(out[:-1]):
+        if arg == "-execute":
+            out[i + 1] = f"{out[i + 1]}; {local_raise_command(host)}"
+            break
+    return out
 
 
 # --- forwarder (mini) --------------------------------------------------------
@@ -143,6 +191,7 @@ def forward_main(argv: list[str]) -> int:
     real = find_real_notifier(os.environ.get("PATH", ""), sys.argv[0])
     if real is None:
         return 1
+    argv = add_local_raise(argv, socket.gethostname().split(".")[0])
     os.execv(real, [real] + argv)
     return 1  # not reached
 
@@ -155,7 +204,6 @@ TERMINAL_NOTIFIER = "/opt/homebrew/bin/terminal-notifier"
 HOSTS_PATH = "~/.ssh/agent-notify-hosts"
 # Relative to the remote home, where a non-interactive ssh command starts.
 FOCUS_HELPER = ".dotfiles/bin/agent-notify-focus"
-GHOSTTY_BUNDLE = "com.mitchellh.ghostty"
 
 _SAFE_NAME = re.compile(r"[A-Za-z0-9._-]+")
 _SAFE_WINDOW_MATCH = re.compile(r"[A-Za-z0-9._ -]+")
@@ -236,19 +284,13 @@ def decode_message(
 def build_click_command(host: HostConfig, pane: str) -> str:
     """Shell command terminal-notifier runs on click. Built only from the
     allowlist and a validated pane id, never from received text."""
-    import shlex
-
     remote = shlex.quote(f"{FOCUS_HELPER} {pane}")
-    raise_window = (
-        'tell application "System Events" to tell process "ghostty" to '
-        f'perform action "AXRaise" of (first window whose name contains "{host.window_match}")'
-    )
-    return (
+    ssh = (
         "/usr/bin/ssh -o ClearAllForwardings=yes -o BatchMode=yes -o ConnectTimeout=5 "
-        f"{host.ssh_alias} {remote}; "
-        f"/usr/bin/osascript -e {shlex.quote(raise_window)}; "
-        f"/usr/bin/open -b {GHOSTTY_BUNDLE}"
+        f"{host.ssh_alias} {remote}"
     )
+    window = 'contains "' + host.window_match + '"'
+    return _via_local_tmux(f"{ssh}; {_raise_and_activate(window)}")
 
 
 def build_notifier_argv(
@@ -298,7 +340,6 @@ def receive_main(stdin, stdout, hosts_path: str = HOSTS_PATH, notifier: str = TE
 
 # --- focus helper (mini) -----------------------------------------------------
 
-TMUX = "/opt/homebrew/bin/tmux"  # a non-login ssh command has a bare PATH
 _MAX_ANCESTRY = 64
 
 
