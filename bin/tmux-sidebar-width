@@ -1,0 +1,89 @@
+#!/usr/bin/python3
+"""tmux-sidebar-width WINDOW_ID — put the agent sidebar back to @sidebar_width.
+
+tmux-agent-sidebar applies @sidebar_width once, when it splits its pane off.
+When the window then changes size (a client on another screen attaches), tmux
+shares the difference out over all columns, sidebar included: 34 columns on a
+laptop become 72 on a big monitor.
+
+Run by the window-resized / window-unzoomed hooks in ~/.dotfiles/tmux.conf.
+
+Resizing only the sidebar would push the whole difference onto the pane next to
+it, and the panes would drift apart a little on every reconnect. So the
+difference is spread over the other columns, one cell at a time, like tmux does.
+
+Tests: tests/test_tmux_sidebar_width.py
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+
+
+def tmux(*args: str) -> str:
+    return subprocess.run(["tmux", *args], capture_output=True, text=True).stdout.strip()
+
+
+def rebalance(widths: list[int], sidebar: int, want: int) -> list[int]:
+    """Column widths with `sidebar` at `want`, the others absorbing the change."""
+    out = list(widths)
+    others = [i for i in range(len(out)) if i != sidebar]
+    out[sidebar] = max(1, min(want, sum(out) - len(others)))
+    spare = widths[sidebar] - out[sidebar]
+    step = 1 if spare > 0 else -1
+    while spare and others:
+        # Odd cells go to the narrowest column and come from the widest.
+        for i in sorted(others, key=lambda i: out[i] * step):
+            if spare and (step > 0 or out[i] > 1):
+                out[i] += step
+                spare -= step
+    return out
+
+
+def columns(layout: str) -> list[tuple[int, str | None]]:
+    """(width, pane) per top-level column. The pane is one whose right border is
+    the column's own; None if the column has no such pane (a grid)."""
+    try:
+        root = json.loads(layout)["L"]
+    except (ValueError, KeyError, TypeError):
+        return []  # tmux before the JSON layout format
+    if root.get("t") != "h":
+        return []
+    cols = []
+    for cell in root["c"]:
+        panes = [cell] if cell["t"] == "p" else [c for c in cell["c"] if c["t"] == "p"]
+        cols.append((cell["w"], panes[0]["I"] if panes else None))
+    return cols
+
+
+def main() -> None:
+    window = sys.argv[1]
+    info = tmux("display-message", "-p", "-t", window,
+                "#{window_zoomed_flag}|#{window_width}|#{@sidebar_width}|"
+                "#{P:#{?#{==:#{@pane_role},sidebar},#{pane_id}:#{pane_width} ,}}|#{window_layout}")
+    zoomed, total, setting, sidebars, layout = info.split("|", 4)
+    if zoomed != "0" or not sidebars:
+        return
+    pane, width = sidebars.split()[0].split(":")
+    want = int(total) * int(setting[:-1]) // 100 if setting.endswith("%") else int(setting)
+    if int(width) == want:
+        return
+
+    sizes = [(pane, want)]
+    cols = columns(layout)
+    ids = [c[1] for c in cols]
+    if pane in ids and None not in ids[:-1]:
+        new = rebalance([c[0] for c in cols], ids.index(pane), want)
+        # Left to right: each step only moves that column's right border.
+        sizes = list(zip(ids[:-1], new[:-1]))
+
+    # Skip if the window changed size meanwhile; that resize runs its own hook.
+    tmux("if-shell", "-F", "-t", window,
+         "#{==:#{window_width} #{window_zoomed_flag},%s 0}" % total,
+         " ; ".join(f"resize-pane -t {p} -x {w}" for p, w in sizes))
+
+
+if __name__ == "__main__":
+    main()
