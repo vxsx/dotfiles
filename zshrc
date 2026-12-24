@@ -18,6 +18,8 @@ alias vim=nvim
 export SVN_EDITOR=nvim
 export EDITOR=nvim
 export LC_ALL="en_US.UTF-8"
+# image thumbnails in Claude Code, for terminals it does not recognise (e.g. Rex)
+export CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1
 
 PATH=$PATH:$HOME/.rvm/bin # Add RVM to PATH for scripting
 export PATH=$PATH:$HOME/.local/bin
