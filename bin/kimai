@@ -25,7 +25,7 @@ a day with no entries yet is laid out back to back from its start time, in row o
 lunch break cut in at its time. Saving rewrites only the days you changed.
 
 Config: ~/.config/kimai/config.json (all keys optional):
-    {"url": "https://divio.kimai.cloud", "day_start": "08:00",
+    {"url": "https://divio.kimai.cloud", "day_start": "09:00",
      "lunch_at": "12:00", "lunch": 60, "target": 480}
 """
 
@@ -50,7 +50,7 @@ INDEX_PATH = os.path.join(CONFIG_DIR, "index.json")
 STARTS_PATH = os.path.join(CONFIG_DIR, "starts.json")
 DEFAULTS = {
     "url": "https://divio.kimai.cloud",
-    "day_start": "08:00",
+    "day_start": "09:00",
     "lunch_at": "12:00",
     "lunch": 60,
     "target": 480,
