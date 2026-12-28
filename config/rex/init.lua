@@ -88,41 +88,6 @@ for i = 1, 9 do
   rex.bind("cmd+[Digit" .. i .. "]", "session_tab", { index = i == 9 and -1 or i })
 end
 
--- ctrl+a w lists every session, tab and split. It stands in for Rex's own list
--- (pane.go_to, cmd+p), which doesn't open in Rex 1.0.1.
-local home = os.getenv("HOME")
-local rex_cli = home .. "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
-
-local function run_rex(...)
-  local r, err = rex.exec({ rex_cli, ... }, { timeout = 5 })
-  if not r then error(err, 0) end
-  if not r.ok then error(r.stderr, 0) end
-  return r.stdout
-end
-
-rex.action{
-  name = "go_to_split",
-  title = "Go to Session, Tab or Split…",
-  run = function(ctx)
-    local items = {}
-    for _, s in ipairs(rex.json.decode(run_rex("do", home .. "/.config/rex/list_splits.lua", "--json"))) do
-      local name = s.title and s.title ~= "" and s.title or s.program or s.label
-      local tab = s.tab_name and s.tab .. " " .. s.tab_name or s.tab
-      items[#items + 1] = {
-        id = table.concat({ s.session_id, s.window_id, s.block_id }, "|"),
-        title = ("%s:%s  %s"):format(s.session, tab, name),
-        subtitle = s.cwd,
-        detail = s.block_id == ctx.block_id and "current" or s.program,
-        icon = "terminal",
-      }
-    end
-    local choice = rex.ui.pick{ title = "Go to", placeholder = "Session, tab or split", items = items }
-    if not choice then return end
-    local session_id, window_id, block_id = choice:match("^(.-)|(.-)|(.+)$")
-    run_rex("focus", block_id, "-s", session_id)
-    -- the app doesn't change tab for that by itself
-    rex.client.queue("session.select", { session_id = session_id, window_id = window_id })
-  end,
-}
-
-rex.bind("ctrl+a>w", "go_to_split")
+-- Every session, tab and split on every host, also on cmd+p. Does nothing unless
+-- New Quick Switcher is on in Rex's developer settings.
+rex.bind("ctrl+a>w", "pane.go_to")
